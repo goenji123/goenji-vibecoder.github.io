@@ -627,6 +627,7 @@ function onRoomState(msg) {
   document.title = `${state.room.name || state.handle} — cosmic live`;
   $('room-name-top').textContent = state.room.name || state.handle;
   $('room-handle').textContent = state.handle;
+  syncRoomCodeLabel();
   const badge = $('room-badge');
   badge.textContent = roomLabelVisibility(state.room.visibility);
   badge.className = 'badge ' + (state.room.visibility === 'private' ? 'badge-private' : 'badge-public');
@@ -1968,28 +1969,51 @@ $('chat-form').addEventListener('submit', (ev) => {
 /* Topbar / convite / sair                                             */
 /* ------------------------------------------------------------------ */
 
-$('copy-invite').addEventListener('click', async () => {
-  const url = IS_STATIC
-    ? new URL(`./watch.html?room=${encodeURIComponent(state.handle)}`, location.href).href
-    : `${location.origin}/watch/${encodeURIComponent(state.handle)}`;
+async function copyText(text, okMsg, failMsg) {
   try {
-    await navigator.clipboard.writeText(url);
-    toast('Link de convite copiado!');
+    await navigator.clipboard.writeText(text);
+    toast(okMsg);
   } catch {
     try {
       const ta = document.createElement('textarea');
-      ta.value = url;
+      ta.value = text;
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.append(ta);
       ta.select();
       const ok = document.execCommand('copy');
       ta.remove();
-      toast(ok ? 'Link de convite copiado!' : 'Copie o endereço da página para convidar.');
+      toast(ok ? okMsg : failMsg);
     } catch {
-      toast('Copie o endereço da página para convidar.');
+      toast(failMsg);
     }
   }
+}
+
+function roomCode() {
+  const code = String(state.handle || '').slice(-6);
+  return /^\d{6}$/.test(code) ? code : '';
+}
+
+function syncRoomCodeLabel() {
+  const code = roomCode();
+  const label = $('room-code-label');
+  if (label) label.textContent = code || 'Código';
+  const btn = $('copy-code');
+  if (btn) btn.disabled = !code;
+}
+
+$('copy-invite').addEventListener('click', () => {
+  const url = IS_STATIC
+    ? new URL(`./watch.html?room=${encodeURIComponent(state.handle)}`, location.href).href
+    : `${location.origin}/watch/${encodeURIComponent(state.handle)}`;
+  copyText(url, 'Link de convite copiado!', 'Copie o endereço da página para convidar.');
+});
+
+$('copy-code').addEventListener('click', () => {
+  const code = roomCode();
+  if (!code) { toast('Código da sala ainda não disponível.'); return; }
+  copyText(code, `Código ${code} copiado!`, `O código da sala é ${code}.`);
 });
 
 function leaveRoom() {
