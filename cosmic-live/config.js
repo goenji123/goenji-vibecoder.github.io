@@ -22,6 +22,7 @@ window.COSMIC_STATIC = {
       urls: [
         'turn:staticauth.openrelay.metered.ca:80',
         'turn:staticauth.openrelay.metered.ca:443',
+        'turn:staticauth.openrelay.metered.ca:443?transport=tcp',
         'turns:staticauth.openrelay.metered.ca:443?transport=tcp'
       ],
       // segredo PÚBLICO documentado pela Metered para o endpoint staticauth;

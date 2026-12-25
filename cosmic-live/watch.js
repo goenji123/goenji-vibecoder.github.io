@@ -487,6 +487,17 @@ function scheduleReconnect() {
   }, delay);
 }
 
+const pendingSignals = [];
+const signalChains = new Map(); // connId -> promise (serializa por conexão)
+function queueSignal(from, data) {
+  const key = typeof data.connId === 'string' && data.connId ? data.connId : 'misc';
+  const prev = signalChains.get(key) || Promise.resolve();
+  const next = prev.then(() => handleSignal(from, data))
+    .catch((err) => console.error('[cosmic live] signal', err));
+  signalChains.set(key, next);
+  next.finally(() => { if (signalChains.get(key) === next) signalChains.delete(key); });
+}
+
 async function handleMessage(msg) {
   switch (msg.type) {
     case 'welcome':
@@ -549,7 +560,15 @@ async function handleMessage(msg) {
 
     case 'signal':
       if (typeof msg.from === 'string' && msg.data && typeof msg.data === 'object') {
-        handleSignal(msg.from, msg.data).catch((err) => console.error('[cosmic live] signal', err));
+        if (!state.joined) {
+          // MQTT multi-broker pode entregar a oferta ANTES do room-state;
+          // processar agora criaria a conexão e o teardownRemote do
+          // onRoomState a destruiria (answer nunca sairia). Guarda e
+          // processa depois de entrar.
+          if (pendingSignals.length < 200) pendingSignals.push([msg.from, msg.data]);
+          break;
+        }
+        queueSignal(msg.from, msg.data);
       }
       break;
 
@@ -671,6 +690,12 @@ function onRoomState(msg) {
   }
 
   $('chat-input').focus({ preventScroll: true });
+
+  // sinais que chegaram antes do room-state (reordenação MQTT)
+  if (pendingSignals.length) {
+    const queued = pendingSignals.splice(0);
+    for (const [from, data] of queued) queueSignal(from, data);
+  }
 }
 
 function normalizePeer(p) {
@@ -1212,9 +1237,11 @@ function scheduleIncomingRecovery(peerId, media) {
   entry.timer = setTimeout(() => {
     entry.timer = null;
     if (!state.joined || !state.peers.has(peerId)) return;
-    for (const c of inConns.values()) {
-      if (c.peerId === peerId && c.media === media && c.pc.connectionState === 'connected') return;
-    }
+    // conectado mas sem frame (codec/keyframe) também precisa refazer:
+    // o guard antigo desistia se connectionState==='connected' e o tile
+    // ficava preto para sempre mesmo com ICE ok
+    const tile = tiles.get(tileKey(peerId, media));
+    if (tile && tile.hasFrame && tile.video.videoWidth > 0) return;
     // quem oferece é o remetente: pede para ele refazer a conexão
     sendSignal(peerId, { kind: 'restart-request', media });
     scheduleIncomingRecovery(peerId, media);
@@ -1274,10 +1301,14 @@ async function startOutgoingForPeer(peerId, kind) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     applyQualityToConn(conn);
+    const epochKey = `${peerId}:${kind}`;
+    const epoch = (offerEpochs.get(epochKey) || 0) + 1;
+    offerEpochs.set(epochKey, epoch);
     const offerMsg = {
       kind: 'description',
       connId,
       media: kind,
+      epoch,
       description: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
     };
     sendSignal(peerId, offerMsg);
@@ -1315,6 +1346,8 @@ function flushPending(conn) {
   }
 }
 
+const offerEpochs = new Map(); // remetente->destinatário:mídia -> epoch
+const seenOfferEpochs = new Map(); // remetente:mídia -> maior epoch aceito
 const orphanCandidates = new Map(); // connId -> { list, ts }
 function bufferOrphanCandidate(connId, candidate) {
   const now = Date.now();
@@ -1373,6 +1406,15 @@ async function handleSignal(from, data) {
 
     if (desc.type === 'offer') {
       const media = data.media === 'screen' || data.media === 'camera' || data.media === 'mic' ? data.media : 'camera';
+      // reordenação MQTT: oferta velha chegando depois da nova fecharia a
+      // conexão boa. Epoch monotônico por remetente/mídia resolve.
+      const epoch = Number(data.epoch) || 0;
+      if (epoch > 0) {
+        const eKey = `${from}:${media}`;
+        const seen = seenOfferEpochs.get(eKey) || 0;
+        if (epoch < seen) return;
+        seenOfferEpochs.set(eKey, epoch);
+      }
       // nova oferta do mesmo remetente/mídia (ex.: ele ligou "Impedir conexões
       // diretas" e refez as conexões) substitui a conexão de entrada antiga
       for (const [oldId, old] of [...inConns]) {
@@ -1386,7 +1428,7 @@ async function handleSignal(from, data) {
       if (!conn) {
         let pc;
         try {
-          pc = new RTCPeerConnection(rtcConfig());
+          pc = new RTCPeerConnection(rtcConfig(true));
         } catch (err) {
           console.error('[cosmic live] RTCPeerConnection', err);
           return;
@@ -1515,7 +1557,7 @@ function forceRelayActive() {
 
 // Configuração de todo RTCPeerConnection: com "Impedir conexões diretas" ligado
 // e um TURN disponível, só candidatos relay são usados (esconde o IP, como no Go Live Pro).
-function rtcConfig() {
+function rtcConfig(incoming = false) {
   // TURN sem username/credential faz o RTCPeerConnection lançar erro e mata
   // a mídia inteira: descarta entradas quebradas e segue com o resto.
   const iceServers = (state.iceServers || []).filter((entry) => {
@@ -1530,7 +1572,7 @@ function rtcConfig() {
     rtcpMuxPolicy: 'require',
     iceCandidatePoolSize: 4
   };
-  if (forceRelayActive() || relayOnlyNextAttempt) config.iceTransportPolicy = 'relay';
+  if (!incoming && (forceRelayActive() || relayOnlyNextAttempt)) config.iceTransportPolicy = 'relay';
   return config;
 }
 
