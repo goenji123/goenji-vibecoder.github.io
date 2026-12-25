@@ -1,9 +1,9 @@
 :root{
   color-scheme:dark;
-  --bg:#07110c; --panel:#0b1710; --panel2:#0e1a13;
-  --line:rgba(148,210,170,.14); --line2:rgba(148,210,170,.26);
-  --txt:#e8f2ea; --mut:#9db3a6; --dim:#87a08f;
-  --acc:#4ade80; --acc-dim:rgba(74,222,128,.14); --acc-ink:#06240f;
+  --bg:#0e0714; --panel:#150b1f; --panel2:#1a0f26;
+  --line:rgba(196,148,255,.14); --line2:rgba(196,148,255,.26);
+  --txt:#f0e8f7; --mut:#b3a0c4; --dim:#9a86ad;
+  --acc:#c084fc; --acc-dim:rgba(192,132,252,.14); --acc-ink:#2a0a45;
   --r:14px;
   --spring:cubic-bezier(.22,1.36,.36,1);
   --ease:cubic-bezier(.16,1,.3,1);
@@ -45,7 +45,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   position:sticky;top:0;z-index:10;
   display:flex;align-items:center;gap:28px;flex-wrap:wrap;
   padding:10px 22px;border-bottom:1px solid var(--line);
-  background:rgba(7,17,12,.88);backdrop-filter:blur(10px);
+  background:rgba(14,7,20,.88);backdrop-filter:blur(10px);
 }
 .brand{display:flex;align-items:center;gap:11px;flex:none}
 .brand-mark{width:34px;height:34px;display:grid;place-items:center;
@@ -59,7 +59,7 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .nav{position:relative;display:flex;gap:4px;margin-inline:auto;padding:3px;
   border:1px solid var(--line);border-radius:12px;background:var(--panel)}
 .nav-ind{position:absolute;top:3px;left:0;height:calc(100% - 6px);width:0;border-radius:9px;
-  background:var(--acc-dim);box-shadow:inset 0 0 0 1px rgba(74,222,128,.35);
+  background:var(--acc-dim);box-shadow:inset 0 0 0 1px rgba(192,132,252,.35);
   transition:transform .24s var(--ease),width .24s var(--ease);pointer-events:none}
 .nav-item{position:relative;z-index:1;display:flex;align-items:center;gap:8px;min-height:40px;
   padding:8px 14px;border-radius:9px;color:var(--mut);font-size:14.5px;
@@ -96,21 +96,21 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
   border:1px solid var(--line);border-radius:999px;color:var(--mut);font-size:13.5px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--acc);
   animation:pulso 1.6s ease-in-out infinite alternate}
-@keyframes pulso{from{opacity:.45}to{opacity:1;box-shadow:0 0 0 4px rgba(74,222,128,.15)}}
+@keyframes pulso{from{opacity:.45}to{opacity:1;box-shadow:0 0 0 4px rgba(192,132,252,.15)}}
 
 .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;scroll-margin-top:96px}
 .card{position:relative;display:block;padding:22px;border:1px solid var(--line);border-radius:var(--r);
   background:var(--panel);min-height:218px;overflow:hidden;
   transition:border-color .18s,transform .18s var(--ease)}
-/* spotlight verde fraco seguindo o cursor (um efeito só por card) */
+/* spotlight roxo fraco seguindo o cursor (um efeito só por card) */
 .card::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:0;
-  background:radial-gradient(220px circle at var(--mx,50%) var(--my,50%),rgba(74,222,128,.10),transparent 65%);
+  background:radial-gradient(220px circle at var(--mx,50%) var(--my,50%),rgba(192,132,252,.10),transparent 65%);
   transition:opacity .2s}
 @media (hover:hover){
   a.card:hover{border-color:var(--line2);transform:translateY(-2px)}
   a.card:hover::before{opacity:1}
   a.card:hover .card-foot .seta{transform:translateX(4px)}
-  a.card:hover .card-icon{color:var(--acc);border-color:rgba(74,222,128,.4)}
+  a.card:hover .card-icon{color:var(--acc);border-color:rgba(192,132,252,.4)}
 }
 a.card:active{transform:scale(.99)}
 .card-top{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:34px}
@@ -118,7 +118,7 @@ a.card:active{transform:scale(.99)}
   border:1px solid var(--line);border-radius:10px;color:var(--mut);
   transition:color .18s,border-color .18s}
 .card-icon svg{width:20px;height:20px}
-.badge{padding:4px 11px;border:1px solid rgba(74,222,128,.4);border-radius:999px;
+.badge{padding:4px 11px;border:1px solid rgba(192,132,252,.4);border-radius:999px;
   color:var(--acc);font-size:12.5px}
 .badge-dim{border-color:var(--line);color:var(--dim)}
 .card h2{font-size:20px;font-weight:650;letter-spacing:-.01em}
@@ -127,7 +127,7 @@ a.card:active{transform:scale(.99)}
 .card-foot .seta{display:inline-block;transition:transform .2s var(--spring)}
 .is-empty{opacity:.8}
 .skeleton{display:block;margin-top:26px}
-.skeleton i{display:block;height:8px;border-radius:4px;background:rgba(232,242,234,.09)}
+.skeleton i{display:block;height:8px;border-radius:4px;background:rgba(240,232,247,.09)}
 .skeleton i:first-child{width:62%;margin-bottom:9px}
 .skeleton i:last-child{width:38%}
 .card[hidden]{display:none}
