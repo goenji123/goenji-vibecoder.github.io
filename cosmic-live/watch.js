@@ -318,7 +318,8 @@ async function init() {
       if (err && err.code === 'not-found') {
         showFatalError('Sala não encontrada', 'Essa sala não existe mais ou o link está incorreto. Confira com quem te convidou.');
       } else {
-        showFatalError('Não foi possível conectar', 'Verifique sua conexão e recarregue a página para tentar de novo.');
+        const detail = err ? ` (${err.code || err.type || err.message || 'erro'})` : '';
+        showFatalError('Não foi possível conectar', 'Verifique sua conexão e recarregue a página para tentar de novo.' + detail);
       }
       return;
     }

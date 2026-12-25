@@ -445,6 +445,10 @@
       }
       return;
     }
+    if (typeof session.sendFn === 'function') {
+      try { session.sendFn(msg); } catch { /* ignore */ }
+      return;
+    }
     const conn = session.conn;
     if (!conn) return;
     try {
@@ -737,22 +741,18 @@
     host.peers.clear();
     try { host.roomPeer?.destroy(); } catch { /* ignore */ }
     try { host.codePeer?.destroy(); } catch { /* ignore */ }
+    try {
+      if (host.mqttBus && host.mqttTopics) {
+        host.mqttBus.publish(host.mqttTopics.presence, { id: uuid(), from: 'host', msg: { type: 'host-gone' } }, { retain: true, qos: 1 });
+      }
+      host.mqttBus?.close();
+    } catch { /* ignore */ }
     if (activeHost === host) activeHost = null;
   }
 
   async function tryStartHost(handle, ownerKey) {
     const config = readRoomConfig(handle) || {};
     const name = cleanLine(config.name || '', MAX_ROOM_NAME_LENGTH) || defaultRoomName(handle);
-    let roomPeer;
-    try {
-      roomPeer = await createServerPeer(roomPeerId(handle), 6, 450);
-    } catch (err) {
-      if (err && err.type === 'unavailable-id') {
-        // outra aba já está hospedando esta sala: entra como convidado
-        return null;
-      }
-      throw err;
-    }
     const host = {
       handle,
       key: normHandle(handle),
@@ -764,15 +764,115 @@
       peers: new Map(),
       sessions: new Map(),
       messages: [],
-      roomPeer,
+      roomPeer: null,
       codePeer: null,
+      mqttBus: null,
+      mqttTopics: null,
+      mqttSessions: new Map(),
       destroyed: false
     };
+
+    // Transporte reserva MQTT sobe já, em paralelo: se o PeerJS Cloud
+    // falhar nesta rede, a sala funciona pelo MQTT do mesmo jeito.
+    const mqttReady = startMqttHost(host).catch(() => false);
+
+    let roomPeer = null;
+    let peerErr = null;
+    try {
+      roomPeer = await createServerPeer(roomPeerId(handle), 6, 450);
+    } catch (err) {
+      peerErr = err;
+    }
+
+    if (!roomPeer) {
+      if (peerErr && peerErr.type === 'unavailable-id') {
+        // outra aba já está hospedando esta sala: entra como convidado
+        try { host.mqttBus?.close(); } catch { /* ignore */ }
+        return null;
+      }
+      const mqttOk = await Promise.race([
+        mqttReady,
+        new Promise((r) => setTimeout(() => r(false), 12000))
+      ]);
+      if (!mqttOk) {
+        try { host.mqttBus?.close(); } catch { /* ignore */ }
+        throw peerErr || Object.assign(new Error('Não foi possível conectar.'), { code: 'network' });
+      }
+      console.warn('[cosmic live] PeerJS falhou, sala só no MQTT:', peerErr && (peerErr.type || peerErr.message));
+    }
+
+    host.roomPeer = roomPeer;
     activeHost = host;
-    roomPeer.on('connection', (conn) => acceptPeerConnection(host, conn));
-    startCodePeer(host);
+    if (roomPeer) {
+      roomPeer.on('connection', (conn) => acceptPeerConnection(host, conn));
+      startCodePeer(host);
+    }
     window.addEventListener('pagehide', () => destroyHost(host), { once: true });
     return host;
+  }
+
+  /* Transporte reserva MQTT (host) */
+  async function startMqttHost(host) {
+    if (!window.CosmicMqtt) return false;
+    const key = await window.CosmicMqtt.topicKey(host.handle);
+    const base = 'cosmic-live/v1/' + key;
+    const topics = {
+      toHost: base + '/host',
+      presence: base + '/presence',
+      guest: (clientId) => base + '/guest/' + clientId,
+      code: 'cosmic-live/v1/code/' + String(host.handle).slice(-6)
+    };
+    host.mqttTopics = topics;
+    const bus = new window.CosmicMqtt.Bus('host');
+    host.mqttBus = bus;
+
+    const publishPresence = () => {
+      bus.publish(topics.presence, {
+        id: uuid(), from: 'host',
+        msg: { type: 'host-presence', handle: host.handle, name: host.name, people: host.peers.size }
+      }, { retain: true, qos: 1 });
+    };
+
+    bus.on(topics.toHost, (env) => {
+      if (host.destroyed || !env || !env.from || !env.msg) return;
+      const clientId = String(env.from).slice(0, 64);
+      let session = host.mqttSessions.get(clientId);
+      if (!session || session.closed) {
+        session = newClientSession(host, null, false, null);
+        session.sendFn = (msg) => {
+          bus.publish(topics.guest(clientId), { id: uuid(), from: 'host', msg });
+        };
+        host.mqttSessions.set(clientId, session);
+        // sessão que nunca entra (peek) expira sozinha
+        session._expire = setTimeout(() => {
+          if (!session.joined) {
+            host.mqttSessions.delete(clientId);
+            closeSession(host, session);
+          }
+        }, 90000);
+      }
+      if (env.msg.type === 'bye') {
+        host.mqttSessions.delete(clientId);
+        closeSession(host, session);
+        return;
+      }
+      handleHostMessage(host, session, env.msg);
+    });
+
+    bus.on(topics.code, (env) => {
+      if (host.destroyed || !env || env.msg?.type !== 'code-lookup' || !env.reply) return;
+      bus.publish(String(env.reply).slice(0, 200), {
+        id: uuid(), from: 'host',
+        msg: { type: 'code-info', handle: host.handle, name: host.name }
+      });
+    });
+
+    const ok = await bus.waitUp(12000);
+    if (ok) {
+      publishPresence();
+      host._presenceTimer = setInterval(() => { if (!host.destroyed) publishPresence(); }, 30000);
+    }
+    return ok;
   }
 
   /* ------------------------------------------------------------------ */
@@ -931,11 +1031,64 @@
     }
   }
 
+  const transportChoice = new Map(); // handle -> 'peerjs' | 'mqtt'
+  const socketAttempts = new Map();
+
+  class MqttSocket extends FakeSocket {
+    constructor(handle) {
+      super();
+      this._handle = handle;
+      this._clientId = uuid();
+      this._bus = null;
+      this._topics = null;
+      setTimeout(() => { this._start(); }, 0);
+    }
+    async _start() {
+      if (this._ended || !window.CosmicMqtt) { this._fail(); return; }
+      const key = await window.CosmicMqtt.topicKey(this._handle);
+      const base = 'cosmic-live/v1/' + key;
+      this._topics = { toHost: base + '/host', mine: base + '/guest/' + this._clientId };
+      const bus = new window.CosmicMqtt.Bus('guest');
+      this._bus = bus;
+      bus.on(this._topics.mine, (env) => {
+        if (this.readyState !== 1 || !env || !env.msg) return;
+        this._deliver(env.msg);
+      });
+      const ok = await bus.waitUp(15000);
+      if (this._ended) return;
+      if (!ok) { this._fail(); return; }
+      this._doOpen();
+    }
+    send(data) {
+      if (this.readyState !== 1 || !this._bus) return;
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      const sent = this._bus.publish(this._topics.toHost, { id: uuid(), from: this._clientId, msg });
+      if (!sent) this._fail();
+    }
+    _cleanup() {
+      try {
+        if (this._bus && this._topics) {
+          this._bus.publish(this._topics.toHost, { id: uuid(), from: this._clientId, msg: { type: 'bye' } });
+        }
+      } catch { /* ignore */ }
+      try { this._bus?.close(); } catch { /* ignore */ }
+      this._bus = null;
+    }
+  }
+
   function createSocket(handle) {
     const key = normHandle(handle);
     if (activeHost && !activeHost.destroyed && activeHost.key === key) {
       return new LocalSocket(activeHost);
     }
+    // alterna transporte a cada reconexão: se um caiu, o outro assume
+    const attempt = (socketAttempts.get(key) || 0) + 1;
+    socketAttempts.set(key, attempt);
+    const first = transportChoice.get(key) || 'mqtt';
+    const useMqtt = attempt % 2 === 1 ? first === 'mqtt' : first !== 'mqtt';
+    if (useMqtt && window.CosmicMqtt) return new MqttSocket(handle);
     return new RemoteSocket(roomPeerId(key));
   }
 
@@ -1044,10 +1197,109 @@
     return String(msg.handle);
   }
 
+  async function mqttRequest(handle, requestMsg, acceptType, timeoutMs) {
+    if (!window.CosmicMqtt) throw Object.assign(new Error('MQTT indisponível'), { code: 'network' });
+    const key = await window.CosmicMqtt.topicKey(handle);
+    const base = 'cosmic-live/v1/' + key;
+    const clientId = uuid();
+    const mine = base + '/guest/' + clientId;
+    const bus = new window.CosmicMqtt.Bus('peek');
+    try {
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Object.assign(new Error('Tempo esgotado no MQTT.'), { code: 'timeout' })), timeoutMs || 14000);
+        bus.on(mine, (env) => {
+          if (!env || !env.msg) return;
+          if (env.msg.type === acceptType) { clearTimeout(timer); resolve(env.msg); }
+          else if (env.msg.type === 'room-error' || env.msg.type === 'error') {
+            clearTimeout(timer);
+            reject(Object.assign(new Error(env.msg.message || 'Sala não encontrada.'), { code: 'not-found' }));
+          }
+        });
+        bus.waitUp(12000).then((ok) => {
+          if (!ok) { clearTimeout(timer); reject(Object.assign(new Error('MQTT não conectou.'), { code: 'network' })); return; }
+          // repete o pedido: host pode estar subindo agora
+          let tries = 0;
+          const sendReq = () => {
+            bus.publish(base + '/host', { id: uuid(), from: clientId, msg: requestMsg });
+            tries += 1;
+            if (tries < 4) setTimeout(sendReq, 2500);
+          };
+          sendReq();
+        });
+      });
+    } finally {
+      try { bus.publish(base + '/host', { id: uuid(), from: clientId, msg: { type: 'bye' } }); } catch { /* ignore */ }
+      setTimeout(() => { try { bus.close(); } catch { /* ignore */ } }, 300);
+    }
+  }
+
+  async function peekRoomMqtt(handle) {
+    const msg = await mqttRequest(handle, { type: 'peek' }, 'room-info', 14000);
+    const room = msg.room && typeof msg.room === 'object' ? msg.room : {};
+    return {
+      handle: room.handle || handle,
+      name: room.name || defaultRoomName(handle),
+      visibility: 'private',
+      people: Number(msg.people) || 0,
+      createdAt: Number(room.createdAt) || Date.now()
+    };
+  }
+
+  async function resolveCodeMqtt(code) {
+    if (!window.CosmicMqtt) throw Object.assign(new Error('MQTT indisponível'), { code: 'network' });
+    const clientId = uuid();
+    const mine = 'cosmic-live/v1/code-reply/' + clientId;
+    const bus = new window.CosmicMqtt.Bus('code');
+    try {
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Object.assign(new Error('Tempo esgotado no MQTT.'), { code: 'timeout' })), 14000);
+        bus.on(mine, (env) => {
+          if (env && env.msg && env.msg.type === 'code-info' && env.msg.handle) {
+            clearTimeout(timer);
+            resolve(String(env.msg.handle));
+          }
+        });
+        bus.waitUp(12000).then((ok) => {
+          if (!ok) { clearTimeout(timer); reject(Object.assign(new Error('MQTT não conectou.'), { code: 'network' })); return; }
+          let tries = 0;
+          const sendReq = () => {
+            bus.publish('cosmic-live/v1/code/' + code, { id: uuid(), from: clientId, reply: mine, msg: { type: 'code-lookup' } });
+            tries += 1;
+            if (tries < 4) setTimeout(sendReq, 2500);
+          };
+          sendReq();
+        });
+      });
+    } finally {
+      setTimeout(() => { try { bus.close(); } catch { /* ignore */ } }, 300);
+    }
+  }
+
+  function raceTransports(peerFn, mqttFn) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let failures = 0;
+      let lastErr = null;
+      const win = (transport) => (value) => {
+        if (settled) return;
+        settled = true;
+        resolve({ value, transport });
+      };
+      const fail = (err) => {
+        failures += 1;
+        lastErr = err;
+        if (!settled && failures >= 2) { settled = true; reject(lastErr); }
+      };
+      Promise.resolve().then(peerFn).then(win('peerjs'), fail);
+      Promise.resolve().then(mqttFn).then(win('mqtt'), fail);
+    });
+  }
+
   async function prepareRoom(inputHandle) {
     let handle = String(inputHandle || '').trim();
     if (/^\d{6}$/.test(handle)) {
-      handle = await resolveCode(handle);
+      const r = await raceTransports(() => resolveCode(handle), () => resolveCodeMqtt(handle));
+      handle = r.value;
     }
     handle = normalizeHandleInput(handle);
     if (!handle) {
@@ -1059,7 +1311,9 @@
       const host = await tryStartHost(handle, ownerKey);
       if (host) return roomInfo(host);
     }
-    return peekRoom(handle);
+    const r = await raceTransports(() => peekRoom(handle), () => peekRoomMqtt(handle));
+    transportChoice.set(key, r.transport);
+    return r.value;
   }
 
   window.CosmicPeer = {
