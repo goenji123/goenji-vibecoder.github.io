@@ -11,14 +11,68 @@
   if (typeof window === 'undefined') return;
 
   const cfg = window.COSMIC_STATIC || {};
+  // openrelay.metered.ca (login fixo) foi descontinuado e virou blackhole;
+  // o endpoint sem cadastro atual é o staticauth com credencial temporária.
   const DEFAULT_ICE = [
-    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
     {
-      urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turns:openrelay.metered.ca:443?transport=tcp'],
-      username: 'openrelayproject',
-      credential: 'openrelayproject'
+      urls: ['turn:staticauth.openrelay.metered.ca:80', 'turn:staticauth.openrelay.metered.ca:443', 'turns:staticauth.openrelay.metered.ca:443?transport=tcp'],
+      staticAuthSecret: 'openrelayprojectsecret'
     }
   ];
+
+  /* SHA-1 + HMAC síncronos (WebCrypto é assíncrono e iceServers() precisa
+     responder na hora). Só para gerar a credencial temporária do TURN
+     estilo coturn: username = validade (unix), credential =
+     base64(HMAC-SHA1(segredo, username)). */
+  function sha1Bytes(input) {
+    const ml = input.length;
+    const withPad = [];
+    for (const b of input) withPad.push(b);
+    withPad.push(0x80);
+    while (withPad.length % 64 !== 56) withPad.push(0);
+    const bitLen = ml * 8;
+    for (let i = 7; i >= 0; i--) withPad.push(Math.floor(bitLen / Math.pow(2, i * 8)) & 0xff);
+    let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+    const w = new Array(80);
+    const rotl = (x, n) => ((x << n) | (x >>> (32 - n))) | 0;
+    for (let chunk = 0; chunk < withPad.length; chunk += 64) {
+      for (let i = 0; i < 16; i++) {
+        const j = chunk + i * 4;
+        w[i] = (withPad[j] << 24) | (withPad[j + 1] << 16) | (withPad[j + 2] << 8) | withPad[j + 3];
+      }
+      for (let i = 16; i < 80; i++) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+      let a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (let i = 0; i < 80; i++) {
+        let f, k;
+        if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+        else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        const tmp = (rotl(a, 5) + f + e + k + w[i]) | 0;
+        e = d; d = c; c = rotl(b, 30); b = a; a = tmp;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0; h4 = (h4 + e) | 0;
+    }
+    const out = [];
+    for (const h of [h0, h1, h2, h3, h4]) {
+      out.push((h >>> 24) & 0xff, (h >>> 16) & 0xff, (h >>> 8) & 0xff, h & 0xff);
+    }
+    return out;
+  }
+
+  function hmacSha1Base64(secret, message) {
+    const enc = (str) => Array.from(new TextEncoder().encode(str));
+    let key = enc(secret);
+    if (key.length > 64) key = sha1Bytes(key);
+    while (key.length < 64) key.push(0);
+    const ipad = key.map((b) => b ^ 0x36);
+    const opad = key.map((b) => b ^ 0x5c);
+    const digest = sha1Bytes(opad.concat(sha1Bytes(ipad.concat(enc(message)))));
+    let bin = '';
+    for (const b of digest) bin += String.fromCharCode(b);
+    return btoa(bin);
+  }
 
   const MAX_NAME_LENGTH = 24;
   const MAX_ROOM_NAME_LENGTH = 32;
@@ -37,7 +91,17 @@
 
   function iceServers() {
     const list = Array.isArray(cfg.iceServers) && cfg.iceServers.length ? cfg.iceServers : DEFAULT_ICE;
-    return JSON.parse(JSON.stringify(list));
+    const copy = JSON.parse(JSON.stringify(list));
+    for (const entry of copy) {
+      if (entry && typeof entry.staticAuthSecret === 'string' && entry.staticAuthSecret) {
+        // credencial temporária estilo coturn (validade de 12h)
+        const username = String(Math.floor(Date.now() / 1000) + 12 * 3600);
+        entry.username = username;
+        entry.credential = hmacSha1Base64(entry.staticAuthSecret, username);
+        delete entry.staticAuthSecret;
+      }
+    }
+    return copy;
   }
 
   function stableToken(id) {

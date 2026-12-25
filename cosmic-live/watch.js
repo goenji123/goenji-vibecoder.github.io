@@ -184,20 +184,27 @@ function showSoundBanner() {
   if (b) b.hidden = false;
 }
 
-function resumeAllMedia() {
+function resumeAllMedia(hideBanner = true) {
   const tryPlay = (el) => {
     const p = el.play?.();
-    if (p && typeof p.catch === 'function') p.catch(() => {});
+    if (p && typeof p.catch === 'function') {
+      p.catch((err) => {
+        if (err && err.name === 'NotAllowedError') showSoundBanner();
+      });
+    }
   };
   for (const t of tiles.values()) tryPlay(t.video);
   for (const a of audioEls.values()) tryPlay(a);
-  $('sound-banner').hidden = true;
+  if (hideBanner) $('sound-banner').hidden = true;
 }
 
-$('sound-banner').addEventListener('click', resumeAllMedia);
-document.addEventListener('pointerdown', () => {
-  if (!$('sound-banner').hidden) resumeAllMedia();
-}, { passive: true });
+$('sound-banner').addEventListener('click', () => resumeAllMedia(true));
+// qualquer toque/clique é gesto: aproveita para destravar vídeo/áudio que o
+// navegador tenha bloqueado (autoplay com som no celular)
+document.addEventListener('pointerdown', () => resumeAllMedia(true), { passive: true });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') resumeAllMedia(false);
+});
 
 function roomLabelVisibility(visibility) {
   return visibility === 'private' ? 'Privada' : 'Pública';
@@ -691,7 +698,7 @@ function onPeerLeft(id) {
   for (const key of [...tiles.keys()]) {
     if (key.startsWith(id + ':')) removeTile(key);
   }
-  removeAudio(id);
+  removePeerAudios(id);
   renderParticipants();
   updateStageVisibility();
 }
@@ -721,6 +728,7 @@ function onPeerSharing(msg) {
     } else {
       closeIncomingByPeer(msg.id, kind);
       removeTile(tileKey(msg.id, kind));
+      removeAudio(`${msg.id}:${kind}`);
     }
   }
   updateStageVisibility();
@@ -825,7 +833,11 @@ function createTileElement(peerId, media) {
   const video = document.createElement('video');
   video.autoplay = true;
   video.playsInline = true;
-  if (peerId === state.selfId) video.muted = true;
+  video.setAttribute('playsinline', '');
+  // vídeo sempre muted: no celular, vídeo remoto COM som é bloqueado pelo
+  // autoplay e o tile fica preto. O som (tela/mic) chega por <audio> separado.
+  video.muted = true;
+  video.setAttribute('muted', '');
 
   const placeholder = document.createElement('div');
   placeholder.className = 'tile-placeholder';
@@ -847,7 +859,7 @@ function createTileElement(peerId, media) {
   label.append(dot, kindEl, nameEl);
 
   root.append(video, placeholder, label);
-  return { root, video, placeholder, nameEl, kindEl };
+  return { root, video, placeholder, placeholderText: text, nameEl, kindEl };
 }
 
 function ensureTile(peerId, media, stream = null) {
@@ -855,31 +867,64 @@ function ensureTile(peerId, media, stream = null) {
   let tile = tiles.get(key);
   if (!tile) {
     const parts = createTileElement(peerId, media);
-    tile = { ...parts, peerId, media };
+    tile = { ...parts, peerId, media, hasFrame: false, frameWatchdog: null };
     tiles.set(key, tile);
     $('stage-grid').append(tile.root);
+    // placeholder só some quando chega frame de verdade (antes sumia ao
+    // atribuir o stream e o convidado via um tile preto silencioso)
+    const onFrame = () => {
+      if (tile.video.videoWidth > 0) {
+        tile.hasFrame = true;
+        tile.placeholder.hidden = true;
+        if (tile.frameWatchdog) { clearTimeout(tile.frameWatchdog); tile.frameWatchdog = null; }
+      }
+    };
+    tile.video.addEventListener('loadeddata', onFrame);
+    tile.video.addEventListener('playing', onFrame);
+    tile.video.addEventListener('resize', onFrame);
     if (peerId !== state.selfId && (media === 'screen' || media === 'camera')) {
       observeRemoteTile(tile, peerId, media);
     }
   }
-  if (stream) {
+  if (stream && tile.video.srcObject !== stream) {
     tile.video.srcObject = stream;
-    tile.placeholder.hidden = true;
-    const p = tile.video.play();
-    if (p && typeof p.catch === 'function') {
-      p.catch((err) => {
-        if (err && err.name === 'NotAllowedError') showSoundBanner();
-      });
+    tile.hasFrame = tile.video.videoWidth > 0;
+    tile.placeholder.hidden = tile.hasFrame;
+    if (!tile.hasFrame) {
+      tile.placeholderText.textContent = peerId === state.selfId
+        ? 'Preparando transmissão…' : 'Conectando transmissão…';
     }
+    armFrameWatchdog(tile);
+  }
+  if (stream) {
+    const p = tile.video.play();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
   }
   renderTileLabels();
   updateStageVisibility();
   return tile;
 }
 
+// Se o stream chegou mas nenhum frame aparece, não deixa preto silencioso:
+// mostra "Reconectando…" e pede para o remetente refazer a conexão.
+function armFrameWatchdog(tile) {
+  if (tile.frameWatchdog) clearTimeout(tile.frameWatchdog);
+  if (tile.peerId === state.selfId) return;
+  tile.frameWatchdog = setTimeout(() => {
+    tile.frameWatchdog = null;
+    if (!tiles.has(tileKey(tile.peerId, tile.media))) return;
+    if (tile.hasFrame && tile.video.videoWidth > 0) return;
+    tile.placeholder.hidden = false;
+    tile.placeholderText.textContent = 'Reconectando transmissão…';
+    scheduleIncomingRecovery(tile.peerId, tile.media);
+    armFrameWatchdog(tile);
+  }, 10000);
+}
+
 function removeTile(key) {
   const tile = tiles.get(key);
   if (!tile) return;
+  if (tile.frameWatchdog) clearTimeout(tile.frameWatchdog);
   if (typeof tile.cleanupSize === 'function') tile.cleanupSize();
   try { tile.video.pause(); } catch { /* ignore */ }
   tile.video.srcObject = null;
@@ -891,43 +936,56 @@ function removeTile(key) {
 function attachStream(peerId, media, stream) {
   if (!stream) return;
   if (media === 'mic') {
-    attachAudio(peerId, stream);
+    attachAudio(peerId, stream, peerId);
     return;
   }
   if (media !== 'screen' && media !== 'camera') return;
   ensureTile(peerId, media, stream);
+  // o som da tela/câmera sai por <audio> separado (o vídeo é muted para o
+  // autoplay do celular não bloquear); chave própria, sem duplicar com o mic
+  if (stream.getAudioTracks().length > 0) {
+    attachAudio(`${peerId}:${media}`, stream, null);
+  }
 }
 
-function attachAudio(peerId, stream) {
-  let el = audioEls.get(peerId);
+function attachAudio(key, stream, micPeerId) {
+  let el = audioEls.get(key);
   if (!el) {
     el = document.createElement('audio');
     el.autoplay = true;
-    el.dataset.peer = peerId;
+    el.dataset.peer = key;
     $('audio-sink').append(el);
-    audioEls.set(peerId, el);
+    audioEls.set(key, el);
   }
-  el.srcObject = stream;
+  if (el.srcObject !== stream) el.srcObject = stream;
   const p = el.play();
   if (p && typeof p.catch === 'function') {
     p.catch((err) => {
       if (err && err.name === 'NotAllowedError') showSoundBanner();
     });
   }
-  const peer = state.peers.get(peerId);
-  if (peer && !peer.mic) {
-    peer.mic = true;
-    renderParticipants();
+  if (micPeerId) {
+    const peer = state.peers.get(micPeerId);
+    if (peer && !peer.mic) {
+      peer.mic = true;
+      renderParticipants();
+    }
   }
 }
 
-function removeAudio(peerId) {
-  const el = audioEls.get(peerId);
+function removeAudio(key) {
+  const el = audioEls.get(key);
   if (!el) return;
   try { el.pause(); } catch { /* ignore */ }
   el.srcObject = null;
   el.remove();
-  audioEls.delete(peerId);
+  audioEls.delete(key);
+}
+
+function removePeerAudios(peerId) {
+  removeAudio(peerId);
+  removeAudio(`${peerId}:screen`);
+  removeAudio(`${peerId}:camera`);
 }
 
 function renderTileLabels() {
@@ -1026,6 +1084,73 @@ function tracksFor(kind) {
   return [];
 }
 
+/* Recuperação de mídia: antes, ICE failed fechava a conexão e sumia com o
+   tile, sem tentar de novo — convidado ficava no preto. Agora os dois lados
+   tentam refazer a conexão com espera crescente (backoff), sem duplicar. */
+const recoveryState = new Map(); // chave -> { attempts, timer, lastRedo }
+const RECOVERY_DELAYS = [8000, 15000, 30000, 30000, 30000];
+
+function recoveryEntry(key) {
+  let entry = recoveryState.get(key);
+  if (!entry) {
+    entry = { attempts: 0, timer: null, lastRedo: 0 };
+    recoveryState.set(key, entry);
+  }
+  return entry;
+}
+
+function resetRecovery(key) {
+  const entry = recoveryState.get(key);
+  if (!entry) return;
+  entry.attempts = 0;
+  if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+}
+
+function redoOutgoing(peerId, kind) {
+  const entry = recoveryEntry(`out:${peerId}:${kind}`);
+  const now = Date.now();
+  if (now - entry.lastRedo < 3000) return; // anti-loop: no máx. 1 refazer a cada 3s
+  entry.lastRedo = now;
+  for (const [id, c] of [...outConns]) {
+    if (c.peerId === peerId && c.media === kind) closeConn(outConns, id);
+  }
+  if (!state.joined || !local[kind]?.active || !state.peers.has(peerId)) return;
+  startOutgoingForPeer(peerId, kind).catch((err) => console.error('[cosmic live] outgoing', err));
+}
+
+function scheduleOutgoingRecovery(peerId, kind) {
+  const entry = recoveryEntry(`out:${peerId}:${kind}`);
+  if (entry.timer) return;
+  const delay = RECOVERY_DELAYS[Math.min(entry.attempts, RECOVERY_DELAYS.length - 1)];
+  entry.attempts += 1;
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (!state.joined || !local[kind]?.active || !state.peers.has(peerId)) return;
+    // se já reconectou sozinho, não refaz
+    for (const c of outConns.values()) {
+      if (c.peerId === peerId && c.media === kind && c.pc.connectionState === 'connected') return;
+    }
+    redoOutgoing(peerId, kind);
+  }, delay);
+}
+
+function scheduleIncomingRecovery(peerId, media) {
+  const entry = recoveryEntry(`in:${peerId}:${media}`);
+  if (entry.timer) return;
+  const delay = RECOVERY_DELAYS[Math.min(entry.attempts, RECOVERY_DELAYS.length - 1)];
+  entry.attempts += 1;
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (!state.joined || !state.peers.has(peerId)) return;
+    for (const c of inConns.values()) {
+      if (c.peerId === peerId && c.media === media && c.pc.connectionState === 'connected') return;
+    }
+    // quem oferece é o remetente: pede para ele refazer a conexão
+    sendSignal(peerId, { kind: 'restart-request', media });
+    scheduleIncomingRecovery(peerId, media);
+  }, delay);
+}
+
 async function startOutgoingForPeer(peerId, kind) {
   if (!state.joined || !peerId || peerId === state.selfId) return;
   const tracks = tracksFor(kind);
@@ -1060,8 +1185,16 @@ async function startOutgoingForPeer(peerId, kind) {
     }
   };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-      if (outConns.get(connId)?.pc === pc) closeConn(outConns, connId);
+    if (pc.connectionState === 'connected') {
+      resetRecovery(`out:${peerId}:${kind}`);
+    } else if (pc.connectionState === 'failed') {
+      if (outConns.get(connId)?.pc === pc) {
+        closeConn(outConns, connId);
+        scheduleOutgoingRecovery(peerId, kind);
+      }
+    } else if (pc.connectionState === 'disconnected') {
+      // disconnected pode voltar sozinho: espera a graça do backoff
+      scheduleOutgoingRecovery(peerId, kind);
     }
   };
 
@@ -1091,6 +1224,13 @@ function flushPending(conn) {
 }
 
 async function handleSignal(from, data) {
+  if (data.kind === 'restart-request') {
+    const media = data.media === 'screen' || data.media === 'camera' || data.media === 'mic' ? data.media : '';
+    if (media && state.joined && local[media]?.active && state.peers.has(from)) {
+      redoOutgoing(from, media);
+    }
+    return;
+  }
   const connId = typeof data.connId === 'string' ? data.connId : '';
   if (!connId) return;
 
@@ -1135,16 +1275,19 @@ async function handleSignal(from, data) {
           attachStream(from, media, stream);
         };
         pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-            if (inConns.get(connId)?.pc === pc) {
-              closeConn(inConns, connId);
-              if (media !== 'mic') {
-                removeTile(tileKey(from, media));
-                updateStageVisibility();
-              } else {
-                removeAudio(from);
+          if (pc.connectionState === 'connected') {
+            resetRecovery(`in:${from}:${media}`);
+          } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            if (inConns.get(connId)?.pc !== pc) return;
+            if (pc.connectionState === 'failed') closeConn(inConns, connId);
+            if (media !== 'mic') {
+              const tile = tiles.get(tileKey(from, media));
+              if (tile && !(tile.hasFrame && tile.video.videoWidth > 0)) {
+                tile.placeholder.hidden = false;
+                tile.placeholderText.textContent = 'Reconectando transmissão…';
               }
             }
+            scheduleIncomingRecovery(from, media);
           }
         };
       }
@@ -1220,7 +1363,15 @@ function forceRelayActive() {
 // Configuração de todo RTCPeerConnection: com "Impedir conexões diretas" ligado
 // e um TURN disponível, só candidatos relay são usados (esconde o IP, como no Go Live Pro).
 function rtcConfig() {
-  const config = { iceServers: state.iceServers };
+  // TURN sem username/credential faz o RTCPeerConnection lançar erro e mata
+  // a mídia inteira: descarta entradas quebradas e segue com o resto.
+  const iceServers = (state.iceServers || []).filter((entry) => {
+    if (!entry) return false;
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    const hasTurn = urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
+    return !hasTurn || (entry.username && entry.credential);
+  });
+  const config = { iceServers: iceServers.length ? iceServers : [{ urls: 'stun:stun.l.google.com:19302' }] };
   if (forceRelayActive()) config.iceTransportPolicy = 'relay';
   return config;
 }
