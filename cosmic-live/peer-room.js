@@ -95,7 +95,9 @@
     for (const entry of copy) {
       if (entry && typeof entry.staticAuthSecret === 'string' && entry.staticAuthSecret) {
         // credencial temporária estilo coturn (validade de 12h)
-        const username = String(Math.floor(Date.now() / 1000) + 12 * 3600);
+        // formato coturn: "<validade-unix>:<rótulo>" — sem o rótulo o
+        // servidor pode rejeitar a credencial e nenhum relay é concedido
+        const username = String(Math.floor(Date.now() / 1000) + 12 * 3600) + ':cosmic';
         entry.username = username;
         entry.credential = hmacSha1Base64(entry.staticAuthSecret, username);
         delete entry.staticAuthSecret;
@@ -729,7 +731,7 @@
     if (!target || target === client) return;
     const data = msg.data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-    if (data.kind !== 'description' && data.kind !== 'candidate') return;
+    if (data.kind !== 'description' && data.kind !== 'candidate' && data.kind !== 'restart-request') return;
     sessionSend(target, { type: 'signal', from: client.id, data });
   }
 

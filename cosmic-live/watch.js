@@ -641,6 +641,16 @@ function onRoomState(msg) {
   showScreen('app');
 
   renderParticipants();
+  // quem já estava transmitindo quando entrei: cria o tile e pede a mídia
+  // (antes só aparecia se chegasse peer-sharing ou ontrack — podia ficar sem nada)
+  for (const p of state.peers.values()) {
+    for (const kind of ['screen', 'camera']) {
+      if (p.sharing && p.sharing[kind]) {
+        ensureTile(p.id, kind);
+        sendSignal(p.id, { kind: 'restart-request', media: kind });
+      }
+    }
+  }
   renderTileLabels();
   updateStageVisibility();
   syncControlButtons();
@@ -841,6 +851,9 @@ function createTileElement(peerId, media) {
 
   const placeholder = document.createElement('div');
   placeholder.className = 'tile-placeholder';
+  // o <video> é absolute e cobria o placeholder (spinner/texto invisíveis)
+  placeholder.style.position = 'relative';
+  placeholder.style.zIndex = '2';
   const spinner = document.createElement('div');
   spinner.className = 'spinner sm';
   const text = document.createElement('span');
@@ -884,6 +897,10 @@ function ensureTile(peerId, media, stream = null) {
     tile.video.addEventListener('resize', onFrame);
     if (peerId !== state.selfId && (media === 'screen' || media === 'camera')) {
       observeRemoteTile(tile, peerId, media);
+      // se a oferta nem chegar, o watchdog pede a mídia de novo (antes só
+      // armava quando o stream chegava: spinner infinito sem recuperação)
+      armFrameWatchdog(tile);
+      tile.root.addEventListener('click', () => showTileDiag(tile));
     }
   }
   if (stream && tile.video.srcObject !== stream) {
@@ -915,10 +932,53 @@ function armFrameWatchdog(tile) {
     if (!tiles.has(tileKey(tile.peerId, tile.media))) return;
     if (tile.hasFrame && tile.video.videoWidth > 0) return;
     tile.placeholder.hidden = false;
-    tile.placeholderText.textContent = 'Reconectando transmissão…';
+    tile.placeholderText.textContent = 'Reconectando transmissão… ' + tileDiagSummary(tile);
     scheduleIncomingRecovery(tile.peerId, tile.media);
     armFrameWatchdog(tile);
-  }, 10000);
+  }, 6000);
+}
+
+function tileDiagSummary(tile) {
+  let ice = 'sem-conexao';
+  for (const c of inConns.values()) {
+    if (c.peerId === tile.peerId && c.media === tile.media) ice = c.pc.iceConnectionState;
+  }
+  return `(ICE: ${ice} · toque para detalhes)`;
+}
+
+async function showTileDiag(tile) {
+  let conn = null;
+  for (const c of inConns.values()) {
+    if (c.peerId === tile.peerId && c.media === tile.media) conn = c;
+  }
+  if (!conn) {
+    tile.placeholder.hidden = false;
+    tile.placeholderText.textContent = 'Sem conexão de mídia ainda — pedindo de novo…';
+    scheduleIncomingRecovery(tile.peerId, tile.media);
+    return;
+  }
+  const pc = conn.pc;
+  let extra = '';
+  try {
+    const stats = await pc.getStats();
+    stats.forEach((r) => {
+      if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
+        const l = stats.get(r.localCandidateId);
+        const rem = stats.get(r.remoteCandidateId);
+        extra += ` par:${l?.candidateType || '?'}>${rem?.candidateType || '?'}`;
+      }
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        extra += ` bytes:${r.bytesReceived || 0} frames:${r.framesDecoded || 0}`;
+        const codec = r.codecId ? stats.get(r.codecId) : null;
+        if (codec?.mimeType) extra += ` codec:${codec.mimeType.split('/')[1]}`;
+      }
+    });
+  } catch { /* ignore */ }
+  tile.placeholder.hidden = tile.hasFrame && tile.video.videoWidth > 0;
+  if (!tile.placeholder.hidden) {
+    tile.placeholderText.textContent =
+      `ICE:${pc.iceConnectionState} conn:${pc.connectionState} sinal:${pc.signalingState}${extra}`;
+  }
 }
 
 function removeTile(key) {
@@ -1029,6 +1089,8 @@ function closeConn(map, connId) {
   const conn = map.get(connId);
   if (!conn) return;
   map.delete(connId);
+  if (conn.offerTimer) clearInterval(conn.offerTimer);
+  if (conn.connectWatchdog) clearTimeout(conn.connectWatchdog);
   try { conn.pc.onicecandidate = null; conn.pc.ontrack = null; } catch { /* ignore */ }
   try { conn.pc.close(); } catch { /* ignore */ }
 }
@@ -1088,7 +1150,7 @@ function tracksFor(kind) {
    tile, sem tentar de novo — convidado ficava no preto. Agora os dois lados
    tentam refazer a conexão com espera crescente (backoff), sem duplicar. */
 const recoveryState = new Map(); // chave -> { attempts, timer, lastRedo }
-const RECOVERY_DELAYS = [8000, 15000, 30000, 30000, 30000];
+const RECOVERY_DELAYS = [4000, 6000, 10000, 15000, 30000];
 
 function recoveryEntry(key) {
   let entry = recoveryState.get(key);
@@ -1103,6 +1165,7 @@ function resetRecovery(key) {
   const entry = recoveryState.get(key);
   if (!entry) return;
   entry.attempts = 0;
+  entry.redoCount = 0;
   if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
 }
 
@@ -1111,11 +1174,18 @@ function redoOutgoing(peerId, kind) {
   const now = Date.now();
   if (now - entry.lastRedo < 3000) return; // anti-loop: no máx. 1 refazer a cada 3s
   entry.lastRedo = now;
+  entry.redoCount = (entry.redoCount || 0) + 1;
   for (const [id, c] of [...outConns]) {
     if (c.peerId === peerId && c.media === kind) closeConn(outConns, id);
   }
   if (!state.joined || !local[kind]?.active || !state.peers.has(peerId)) return;
-  startOutgoingForPeer(peerId, kind).catch((err) => console.error('[cosmic live] outgoing', err));
+  // alterna: tentativa ímpar normal, par só-relay (se o caminho direto
+  // está quebrado — mDNS/hairpin — o relay resolve; se o relay estiver
+  // morto, a próxima volta ao normal). Só com TURN configurado.
+  relayOnlyNextAttempt = Boolean(state.iceHasTurn && entry.redoCount % 2 === 0);
+  startOutgoingForPeer(peerId, kind)
+    .catch((err) => console.error('[cosmic live] outgoing', err))
+    .finally(() => { relayOnlyNextAttempt = false; });
 }
 
 function scheduleOutgoingRecovery(peerId, kind) {
@@ -1174,9 +1244,11 @@ async function startOutgoingForPeer(peerId, kind) {
   }
   const conn = { pc, peerId, media: kind, pending: [] };
   outConns.set(connId, conn);
+  adoptOrphanCandidates(connId, conn);
 
   const stream = new MediaStream(tracks);
   for (const track of tracks) pc.addTrack(track, stream);
+  preferSafeCodecs(pc);
   applyQualityToConn(conn);
 
   pc.onicecandidate = (ev) => {
@@ -1202,12 +1274,32 @@ async function startOutgoingForPeer(peerId, kind) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     applyQualityToConn(conn);
-    sendSignal(peerId, {
+    const offerMsg = {
       kind: 'description',
       connId,
       media: kind,
       description: { type: pc.localDescription.type, sdp: pc.localDescription.sdp }
-    });
+    };
+    sendSignal(peerId, offerMsg);
+    // sinalização por broker público pode perder a oferta: reenvia a mesma
+    // até vir answer (o receptor trata oferta repetida da mesma connId)
+    let resends = 0;
+    conn.offerTimer = setInterval(() => {
+      if (outConns.get(connId)?.pc !== pc || pc.signalingState !== 'have-local-offer' || resends >= 4) {
+        clearInterval(conn.offerTimer);
+        return;
+      }
+      resends += 1;
+      sendSignal(peerId, offerMsg);
+    }, 4000);
+    // ICE preso em checking nunca vira failed sozinho em alguns casos:
+    // se não conectar em 14s, refaz (alternando relay nas tentativas pares)
+    conn.connectWatchdog = setTimeout(() => {
+      if (outConns.get(connId)?.pc !== pc) return;
+      if (pc.connectionState === 'connected') return;
+      scheduleOutgoingRecovery(peerId, kind);
+      redoOutgoing(peerId, kind);
+    }, 14000);
   } catch (err) {
     console.error('[cosmic live] falha ao criar oferta', err);
     closeConn(outConns, connId);
@@ -1221,6 +1313,47 @@ function flushPending(conn) {
   for (const cand of list) {
     conn.pc.addIceCandidate(cand).catch(() => {});
   }
+}
+
+const orphanCandidates = new Map(); // connId -> { list, ts }
+function bufferOrphanCandidate(connId, candidate) {
+  const now = Date.now();
+  for (const [id, e] of orphanCandidates) if (now - e.ts > 30000) orphanCandidates.delete(id);
+  let e = orphanCandidates.get(connId);
+  if (!e) { e = { list: [], ts: now }; orphanCandidates.set(connId, e); }
+  if (e.list.length < 60) e.list.push(candidate);
+}
+function adoptOrphanCandidates(connId, conn) {
+  const e = orphanCandidates.get(connId);
+  if (!e) return;
+  orphanCandidates.delete(connId);
+  for (const c of e.list) conn.pending.push(c);
+}
+
+// VP8 primeiro (decoder garantido no Android), H.264 depois, VP9 por último;
+// AV1 fora: em muito celular ele negocia e não decodifica (preto com bytes).
+function preferSafeCodecs(pc) {
+  try {
+    const caps = RTCRtpSender.getCapabilities && RTCRtpSender.getCapabilities('video');
+    if (!caps || !caps.codecs) return;
+    const rank = (mime) => {
+      const m = String(mime || '').toLowerCase();
+      if (m.endsWith('/vp8')) return 0;
+      if (m.endsWith('/h264')) return 1;
+      if (m.endsWith('/vp9')) return 2;
+      if (m.endsWith('/av1')) return 9;
+      return 3; // rtx/red/ulpfec acompanham
+    };
+    const codecs = caps.codecs.filter((c) => rank(c.mimeType) < 9)
+      .sort((a, b) => rank(a.mimeType) - rank(b.mimeType));
+    if (!codecs.length) return;
+    for (const tr of pc.getTransceivers()) {
+      if (tr.sender && tr.sender.track && tr.sender.track.kind === 'video' &&
+          typeof tr.setCodecPreferences === 'function') {
+        try { tr.setCodecPreferences(codecs); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
 }
 
 async function handleSignal(from, data) {
@@ -1260,6 +1393,7 @@ async function handleSignal(from, data) {
         }
         conn = { pc, peerId: from, media, pending: [] };
         inConns.set(connId, conn);
+        adoptOrphanCandidates(connId, conn);
         pc.onicecandidate = (ev) => {
           if (ev.candidate) {
             sendSignal(from, { kind: 'candidate', connId, candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate });
@@ -1292,7 +1426,20 @@ async function handleSignal(from, data) {
         };
       }
       try {
+        if (conn.pc.signalingState === 'stable' && conn.pc.remoteDescription) {
+          // oferta reenviada (retransmissão): só reenvia a answer atual
+          if (conn.pc.localDescription) {
+            sendSignal(from, {
+              kind: 'description',
+              connId,
+              media: conn.media,
+              description: { type: conn.pc.localDescription.type, sdp: conn.pc.localDescription.sdp }
+            });
+          }
+          return;
+        }
         await conn.pc.setRemoteDescription({ type: 'offer', sdp: desc.sdp });
+        preferSafeCodecs(conn.pc);
         flushPending(conn);
         const answer = await conn.pc.createAnswer();
         await conn.pc.setLocalDescription(answer);
@@ -1325,7 +1472,12 @@ async function handleSignal(from, data) {
 
   if (data.kind === 'candidate' && data.candidate) {
     const conn = inConns.get(connId) || outConns.get(connId);
-    if (!conn) return;
+    if (!conn) {
+      // MQTT multi-broker entrega fora de ordem: candidato pode chegar
+      // antes da oferta. Guardar e aplicar quando a conexão nascer.
+      bufferOrphanCandidate(connId, data.candidate);
+      return;
+    }
     if (!conn.pc.remoteDescription || !conn.pc.remoteDescription.type) {
       conn.pending.push(data.candidate);
       return;
@@ -1356,6 +1508,7 @@ function hasTurnServer(servers) {
   });
 }
 
+let relayOnlyNextAttempt = false;
 function forceRelayActive() {
   return Boolean(quality.forceRelay && state.iceHasTurn);
 }
@@ -1371,8 +1524,13 @@ function rtcConfig() {
     const hasTurn = urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
     return !hasTurn || (entry.username && entry.credential);
   });
-  const config = { iceServers: iceServers.length ? iceServers : [{ urls: 'stun:stun.l.google.com:19302' }] };
-  if (forceRelayActive()) config.iceTransportPolicy = 'relay';
+  const config = {
+    iceServers: iceServers.length ? iceServers : [{ urls: 'stun:stun.l.google.com:19302' }],
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+    iceCandidatePoolSize: 4
+  };
+  if (forceRelayActive() || relayOnlyNextAttempt) config.iceTransportPolicy = 'relay';
   return config;
 }
 
