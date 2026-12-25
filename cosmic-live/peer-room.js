@@ -1,0 +1,1067 @@
+// cosmic live — transporte estático via PeerJS Cloud (sinalização + DataChannel).
+//
+// Sem servidor próprio: quem cria a sala hospeda a "autoridade" da sala no
+// próprio navegador (PeerJS ID derivado do handle) e os outros participantes
+// conectam nele por DataConnection. O protocolo de mensagens é o mesmo do
+// servidor Node (register/join/chat/signal/view-quality/...), então o watch.js
+// funciona igual nos dois modos.
+(function () {
+  'use strict';
+
+  if (typeof window === 'undefined') return;
+
+  const cfg = window.COSMIC_STATIC || {};
+  const DEFAULT_ICE = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    {
+      urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+      username: 'peerjs',
+      credential: 'peerjsp'
+    }
+  ];
+
+  const MAX_NAME_LENGTH = 24;
+  const MAX_ROOM_NAME_LENGTH = 32;
+  const MAX_CHAT_LENGTH = 800;
+  const MAX_CHAT_HISTORY = 200;
+  const MAX_PEERS_PER_ROOM = 16;
+  const MESSAGE_WINDOW_MS = 4000;
+  const MESSAGE_WINDOW_MAX = 8;
+  const NAME_COLORS = ['#f9a8d4', '#c4b5fd', '#93c5fd', '#7dd3fc', '#86efac', '#fde68a', '#fdba74', '#fca5a5'];
+  const ROOM_PREFIX = 'cosmic-live-room-';
+  const CODE_PREFIX = 'cosmic-live-code-';
+
+  /* ------------------------------------------------------------------ */
+  /* Helpers                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function iceServers() {
+    const list = Array.isArray(cfg.iceServers) && cfg.iceServers.length ? cfg.iceServers : DEFAULT_ICE;
+    return JSON.parse(JSON.stringify(list));
+  }
+
+  function peerOptions() {
+    const extra = cfg.peer && typeof cfg.peer === 'object' ? cfg.peer : {};
+    const extraConfig = extra.config && typeof extra.config === 'object' ? extra.config : {};
+    return {
+      host: '0.peerjs.com',
+      port: 443,
+      secure: true,
+      path: '/',
+      debug: 0,
+      ...extra,
+      config: { ...extraConfig, iceServers: iceServers() }
+    };
+  }
+
+  function uuid() {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    } catch { /* ignore */ }
+    return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function cleanLine(value, maxLength) {
+    return String(value ?? '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxLength);
+  }
+
+  function cleanMultiline(value, maxLength) {
+    return String(value ?? '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, maxLength);
+  }
+
+  function safeEqual(a, b) {
+    const sa = String(a ?? '');
+    const sb = String(b ?? '');
+    if (sa.length !== sb.length) return false;
+    let diff = 0;
+    for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+    return diff === 0;
+  }
+
+  function colorForId(id) {
+    let hash = 0;
+    for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+    return NAME_COLORS[hash % NAME_COLORS.length];
+  }
+
+  function emptySharing() {
+    return { sharing: false, screen: false, camera: false };
+  }
+
+  function normHandle(handle) {
+    return String(handle ?? '').trim().toLowerCase();
+  }
+
+  function roomPeerId(handle) {
+    return ROOM_PREFIX + normHandle(handle);
+  }
+
+  function codePeerId(code) {
+    return CODE_PREFIX + String(code).trim();
+  }
+
+  function normalizeHandleInput(input) {
+    let s = String(input ?? '').trim();
+    if (!s) return '';
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+      try {
+        const u = new URL(s);
+        const fromQuery = u.searchParams.get('room');
+        if (fromQuery) return fromQuery.trim().replace(/^\/+|\/+$/g, '').slice(0, 80);
+        const parts = u.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+        const i = parts.lastIndexOf('watch');
+        if (i >= 0 && parts[i + 1]) s = parts[i + 1];
+      } catch { /* ignore */ }
+    }
+    return s.replace(/^\/+|\/+$/g, '').slice(0, 80);
+  }
+
+  function defaultRoomName(handle) {
+    const slug = String(handle || '')
+      .replace(/^priv-/i, '')
+      .replace(/-\d{6}$/i, '')
+      .replace(/[-_]+/g, ' ')
+      .trim();
+    return slug.slice(0, MAX_ROOM_NAME_LENGTH) || 'Sala';
+  }
+
+  function storageGet(key) {
+    try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
+  }
+
+  function readOwnerKey(handle) {
+    return storageGet('cosmic:owner:' + normHandle(handle));
+  }
+
+  function readRoomConfig(handle) {
+    try {
+      const raw = storageGet('cosmic:room:' + normHandle(handle));
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      return data && typeof data === 'object' ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function normalizeData(data) {
+    if (typeof data === 'string') {
+      try { return JSON.parse(data); } catch { return null; }
+    }
+    return data;
+  }
+
+  function normalizeError(err, fallbackCode) {
+    const out = err instanceof Error ? err : new Error(String(err && err.message ? err.message : err));
+    if (!out.code) out.code = (err && err.type) || fallbackCode || 'error';
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* PeerJS do cliente (uma por aba) + controle de conexões pendentes    */
+  /* ------------------------------------------------------------------ */
+
+  let clientPeer = null;
+  let clientPeerPromise = null;
+  const pendingTargets = new Map();
+
+  function markPending(target, reject) {
+    let set = pendingTargets.get(target);
+    if (!set) {
+      set = new Set();
+      pendingTargets.set(target, set);
+    }
+    set.add(reject);
+    return () => {
+      const cur = pendingTargets.get(target);
+      if (!cur) return;
+      cur.delete(reject);
+      if (!cur.size) pendingTargets.delete(target);
+    };
+  }
+
+  function rejectTarget(target, err) {
+    const set = pendingTargets.get(target);
+    if (!set) return;
+    pendingTargets.delete(target);
+    for (const reject of [...set]) {
+      try { reject(err); } catch { /* ignore */ }
+    }
+  }
+
+  function rejectAllPending(err) {
+    for (const target of [...pendingTargets.keys()]) rejectTarget(target, err);
+  }
+
+  function onClientPeerError(peer, err) {
+    const type = err && err.type;
+    if (type === 'peer-unavailable') {
+      const m = /peer\s+(\S+)\s*$/.exec(String(err.message || ''));
+      const notFound = normalizeError(err, 'not-found');
+      notFound.code = 'not-found';
+      if (m && m[1]) rejectTarget(m[1], notFound);
+      else rejectAllPending(notFound);
+      return;
+    }
+    if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed' || type === 'ssl-unavailable' || type === 'invalid-key') {
+      rejectAllPending(normalizeError(err, 'network'));
+      return;
+    }
+    if (!peer.destroyed) console.warn('[cosmic live] PeerJS:', type || (err && err.message) || err);
+  }
+
+  function attachClientPeerEvents(peer) {
+    peer.on('disconnected', () => {
+      if (peer.destroyed) return;
+      setTimeout(() => {
+        if (!peer.destroyed && peer.disconnected) {
+          try { peer.reconnect(); } catch { /* ignore */ }
+        }
+      }, 900);
+    });
+  }
+
+  function ensureClientPeer() {
+    if (clientPeer && !clientPeer.destroyed) {
+      if (clientPeer.open) return Promise.resolve(clientPeer);
+    }
+    if (clientPeerPromise) return clientPeerPromise;
+
+    clientPeerPromise = new Promise((resolve, reject) => {
+      if (typeof Peer !== 'function') {
+        reject(Object.assign(new Error('PeerJS não carregou.'), { code: 'network' }));
+        return;
+      }
+      let settled = false;
+      const peer = new Peer(peerOptions());
+      clientPeer = peer;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        clientPeerPromise = null;
+        clientPeer = null;
+        try { peer.destroy(); } catch { /* ignore */ }
+        reject(Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
+      }, 15000);
+
+      peer.on('open', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        attachClientPeerEvents(peer);
+        resolve(peer);
+      });
+
+      peer.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          clientPeer = null;
+          clientPeerPromise = null;
+          try { peer.destroy(); } catch { /* ignore */ }
+          reject(normalizeError(err, 'network'));
+          return;
+        }
+        onClientPeerError(peer, err);
+      });
+    });
+
+    clientPeerPromise.catch(() => {
+      clientPeerPromise = null;
+    });
+    return clientPeerPromise;
+  }
+
+  function peerConnectionOpen(conn) {
+    return Boolean(conn && (conn.open || conn._open || conn.dataChannel && conn.dataChannel.readyState === 'open'));
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Host da sala (roda no navegador de quem criou a sala)               */
+  /* ------------------------------------------------------------------ */
+
+  let activeHost = null;
+
+  function createServerPeer(id, maxUnavailableRetries, retryDelay) {
+    return new Promise((resolve, reject) => {
+      if (typeof Peer !== 'function') {
+        reject(Object.assign(new Error('PeerJS não carregou.'), { type: 'network' }));
+        return;
+      }
+      let attempts = 0;
+      const attempt = () => {
+        let settled = false;
+        let peer;
+        try {
+          peer = new Peer(id, peerOptions());
+        } catch (err) {
+          reject(normalizeError(err, 'peer-error'));
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { peer.destroy(); } catch { /* ignore */ }
+          reject(Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
+        }, 15000);
+
+        peer.on('open', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          peer.on('error', (err) => {
+            if (err && err.type === 'peer-unavailable') return;
+            if (!peer.destroyed) console.warn('[cosmic live] PeerJS host:', (err && (err.type || err.message)) || err);
+          });
+          peer.on('disconnected', () => {
+            if (peer.destroyed) return;
+            setTimeout(() => {
+              if (!peer.destroyed && peer.disconnected) {
+                try { peer.reconnect(); } catch { /* ignore */ }
+              }
+            }, 900);
+          });
+          resolve(peer);
+        });
+
+        peer.on('error', (err) => {
+          if (settled) return;
+          if (err && err.type === 'unavailable-id' && attempts < maxUnavailableRetries) {
+            attempts += 1;
+            settled = true;
+            clearTimeout(timer);
+            try { peer.destroy(); } catch { /* ignore */ }
+            setTimeout(attempt, retryDelay);
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          try { peer.destroy(); } catch { /* ignore */ }
+          reject(normalizeError(err, 'peer-error'));
+        });
+      };
+      attempt();
+    });
+  }
+
+  function startCodePeer(host) {
+    const code = String(host.handle || '').slice(-6);
+    if (!/^\d{6}$/.test(code)) return;
+    let peer;
+    try {
+      peer = new Peer(codePeerId(code), peerOptions());
+    } catch { return; }
+    host.codePeer = peer;
+    peer.on('connection', (conn) => {
+      conn.on('data', (data) => {
+        const msg = normalizeData(data);
+        if (!msg || msg.type !== 'code-lookup') return;
+        try {
+          if (peerConnectionOpen(conn)) conn.send({ type: 'code-info', handle: host.handle, name: host.name });
+        } catch { /* ignore */ }
+      });
+    });
+    peer.on('error', (err) => {
+      if (err && (err.type === 'unavailable-id' || err.type === 'peer-unavailable')) return;
+      if (!peer.destroyed) console.warn('[cosmic live] PeerJS código:', (err && (err.type || err.message)) || err);
+    });
+    peer.on('disconnected', () => {
+      if (peer.destroyed || host.destroyed) return;
+      setTimeout(() => {
+        if (!peer.destroyed && !host.destroyed && peer.disconnected) {
+          try { peer.reconnect(); } catch { /* ignore */ }
+        }
+      }, 1200);
+    });
+  }
+
+  function newClientSession(host, conn, local, deliver) {
+    const session = {
+      id: uuid(),
+      name: null,
+      nameColor: null,
+      joined: false,
+      local: Boolean(local),
+      conn: conn || null,
+      deliver: typeof deliver === 'function' ? deliver : null,
+      mic: false,
+      sharing: emptySharing(),
+      chatTimes: [],
+      refreshAt: 0,
+      closed: false
+    };
+    host.sessions.set(session.id, session);
+    return session;
+  }
+
+  function acceptPeerConnection(host, conn) {
+    const session = newClientSession(host, conn, false, null);
+    conn.on('data', (data) => {
+      if (session.closed || host.destroyed) return;
+      const msg = normalizeData(data);
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+      handleHostMessage(host, session, msg);
+    });
+    conn.on('close', () => closeSession(host, session));
+    conn.on('error', () => closeSession(host, session));
+  }
+
+  function closeSession(host, session) {
+    if (!session || session.closed) return;
+    session.closed = true;
+    if (host.sessions.get(session.id) === session) host.sessions.delete(session.id);
+    if (session.joined) leaveHostRoom(host, session);
+    try {
+      if (session.conn && session.conn.open) session.conn.close();
+    } catch { /* ignore */ }
+  }
+
+  function sessionSend(session, msg) {
+    if (!session || session.closed) return;
+    if (session.local) {
+      if (typeof session.deliver === 'function') {
+        try { session.deliver(msg); } catch { /* ignore */ }
+      }
+      return;
+    }
+    const conn = session.conn;
+    if (!conn) return;
+    try {
+      if (conn.open) conn.send(msg);
+    } catch { /* ignore */ }
+  }
+
+  function broadcast(host, msg, exceptId) {
+    for (const peer of host.peers.values()) {
+      if (exceptId && peer.id === exceptId) continue;
+      sessionSend(peer, msg);
+    }
+  }
+
+  function peerView(client, host) {
+    return {
+      id: client.id,
+      name: client.name,
+      nameColor: client.nameColor,
+      mic: client.mic,
+      sharing: { ...client.sharing },
+      owner: host.ownerId === client.id
+    };
+  }
+
+  function sendRoomState(host, client) {
+    const peers = [...host.peers.values()].filter((p) => p.id !== client.id).map((p) => peerView(p, host));
+    sessionSend(client, {
+      type: 'room-state',
+      room: { handle: host.handle, name: host.name, visibility: 'private', createdAt: host.createdAt },
+      selfId: client.id,
+      selfName: client.name,
+      selfColor: client.nameColor,
+      ownerId: host.ownerId,
+      peers,
+      messages: host.messages.slice(-MAX_CHAT_HISTORY)
+    });
+  }
+
+  function sendHostJoinError(host, client, handle, reason, message) {
+    sessionSend(client, { type: 'join-error', room: handle, reason, message });
+  }
+
+  function hostRegister(host, client, msg) {
+    const name = cleanLine(msg.name, MAX_NAME_LENGTH);
+    if (!name) {
+      sessionSend(client, { type: 'register-error', retryable: true, message: 'Escolha um nome para entrar.' });
+      return;
+    }
+    if (client.joined) {
+      const duplicate = [...host.peers.values()].some(
+        (p) => p.id !== client.id && p.name.toLowerCase() === name.toLowerCase()
+      );
+      if (duplicate) {
+        sessionSend(client, { type: 'register-error', retryable: true, message: 'Já tem alguém com esse nome na sala.' });
+        return;
+      }
+      const renamed = name !== client.name;
+      client.name = name;
+      if (!client.nameColor) client.nameColor = colorForId(client.id);
+      if (renamed) {
+        broadcast(host, { type: 'peer-renamed', id: client.id, name: client.name, nameColor: client.nameColor });
+      }
+    } else {
+      client.name = name;
+      if (!client.nameColor) client.nameColor = colorForId(client.id);
+    }
+    sessionSend(client, {
+      type: 'registered',
+      id: client.id,
+      name: client.name,
+      nameColor: client.nameColor,
+      account: null,
+      guestToken: null
+    });
+  }
+
+  function hostJoin(host, client, msg) {
+    if (!client.name) {
+      sessionSend(client, { type: 'register-error', retryable: true, message: 'Escolha um nome antes de entrar na sala.' });
+      return;
+    }
+    const inputHandle = normalizeHandleInput(msg.room);
+    const key = normHandle(inputHandle);
+    const code = key.replace(/^\/+|\/+$/g, '');
+    const matchesRoom = key === host.key || (/^\d{6}$/.test(code) && code === String(host.handle).slice(-6).toLowerCase());
+    if (!matchesRoom) {
+      sendHostJoinError(host, client, inputHandle, 'not-found', 'Sala não encontrada ou já foi encerrada.');
+      return;
+    }
+    if (client.joined) {
+      sendRoomState(host, client);
+      return;
+    }
+    if (host.peers.size >= MAX_PEERS_PER_ROOM) {
+      sendHostJoinError(host, client, host.handle, 'full', 'A sala está cheia. Tente novamente mais tarde.');
+      return;
+    }
+    if ([...host.peers.values()].some((p) => p.name.toLowerCase() === client.name.toLowerCase())) {
+      sendHostJoinError(host, client, host.handle, 'name-taken', 'Já tem alguém com esse nome na sala. Escolha outro.');
+      return;
+    }
+
+    client.mic = false;
+    client.sharing = emptySharing();
+    client.chatTimes = [];
+    client.refreshAt = 0;
+    client.joined = true;
+    host.peers.set(client.id, client);
+
+    const ownerKeyOk = typeof msg.ownerKey === 'string' && msg.ownerKey.length > 0 && safeEqual(msg.ownerKey, host.ownerKey);
+    let ownerChanged = false;
+    if (ownerKeyOk) {
+      if (host.ownerId !== client.id) {
+        host.ownerId = client.id;
+        ownerChanged = true;
+      }
+    } else if (!host.ownerId || !host.peers.has(host.ownerId)) {
+      host.ownerId = client.id;
+      ownerChanged = true;
+    }
+
+    broadcast(host, {
+      type: 'peer-joined',
+      id: client.id,
+      name: client.name,
+      nameColor: client.nameColor,
+      mic: client.mic,
+      sharing: { ...client.sharing },
+      owner: host.ownerId === client.id
+    }, client.id);
+
+    sendRoomState(host, client);
+
+    if (ownerChanged && host.peers.size > 1) {
+      broadcast(host, { type: 'room-owner', ownerId: host.ownerId }, client.id);
+    }
+  }
+
+  function leaveHostRoom(host, client) {
+    if (!client.joined) return;
+    client.joined = false;
+    client.mic = false;
+    client.sharing = emptySharing();
+    client.chatTimes = [];
+    if (host.peers.get(client.id) === client) host.peers.delete(client.id);
+    if (host.peers.size === 0) {
+      host.ownerId = null;
+      return;
+    }
+    broadcast(host, { type: 'peer-left', id: client.id });
+    if (host.ownerId === client.id) {
+      const next = host.peers.values().next().value;
+      host.ownerId = next ? next.id : null;
+      if (next) broadcast(host, { type: 'room-owner', ownerId: host.ownerId });
+    }
+  }
+
+  function hostSharing(host, client, msg) {
+    if (!client.joined) return;
+    const screen = Boolean(msg.screen);
+    const camera = Boolean(msg.camera);
+    client.sharing = { sharing: screen || camera, screen, camera };
+    broadcast(host, { type: 'peer-sharing', id: client.id, ...client.sharing }, client.id);
+  }
+
+  function hostMic(host, client, msg) {
+    if (!client.joined) return;
+    client.mic = Boolean(msg.mic);
+    broadcast(host, { type: 'peer-mic', id: client.id, mic: client.mic }, client.id);
+  }
+
+  function hostChat(host, client, msg) {
+    if (!client.joined) return;
+    const now = Date.now();
+    client.chatTimes = client.chatTimes.filter((t) => now - t < MESSAGE_WINDOW_MS);
+    if (client.chatTimes.length >= MESSAGE_WINDOW_MAX) {
+      sessionSend(client, { type: 'chat-blocked', message: 'Calma lá! Espere alguns segundos antes de mandar mais mensagens.' });
+      return;
+    }
+    const text = cleanMultiline(msg.text, MAX_CHAT_LENGTH);
+    if (!text) return;
+    client.chatTimes.push(now);
+    const message = {
+      id: uuid(),
+      from: client.id,
+      name: client.name,
+      nameColor: client.nameColor,
+      text,
+      ts: now
+    };
+    host.messages.push(message);
+    if (host.messages.length > MAX_CHAT_HISTORY) host.messages.splice(0, host.messages.length - MAX_CHAT_HISTORY);
+    broadcast(host, { type: 'chat-message', ...message });
+  }
+
+  function hostSignal(host, client, msg) {
+    if (!client.joined) return;
+    const to = typeof msg.to === 'string' ? msg.to : '';
+    const target = host.peers.get(to);
+    if (!target || target === client) return;
+    const data = msg.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    if (data.kind !== 'description' && data.kind !== 'candidate') return;
+    sessionSend(target, { type: 'signal', from: client.id, data });
+  }
+
+  function hostViewQuality(host, client, msg) {
+    if (!client.joined) return;
+    const to = typeof msg.to === 'string' ? msg.to : '';
+    const target = host.peers.get(to);
+    if (!target || target === client) return;
+    const media = msg.media === 'screen' || msg.media === 'camera' ? msg.media : '';
+    if (!media) return;
+    const height = Number(msg.height);
+    if (!Number.isFinite(height) || height < 1 || height > 4320) return;
+    sessionSend(target, { type: 'view-quality', from: client.id, media, height: Math.round(height) });
+  }
+
+  function hostRefreshConns(host, client) {
+    if (!client.joined) return;
+    const now = Date.now();
+    if (client.refreshAt && now - client.refreshAt < 1000) return;
+    client.refreshAt = now;
+    broadcast(host, { type: 'refresh-conns', from: client.id }, client.id);
+  }
+
+  function handleHostMessage(host, client, msg) {
+    if (!host || host.destroyed || !client || client.closed) return;
+    if (msg.type === 'peek') {
+      if (client.joined) return;
+      sessionSend(client, {
+        type: 'room-info',
+        room: { handle: host.handle, name: host.name, visibility: 'private', createdAt: host.createdAt },
+        people: host.peers.size
+      });
+      return;
+    }
+    switch (msg.type) {
+      case 'register':
+        hostRegister(host, client, msg);
+        break;
+      case 'join':
+        hostJoin(host, client, msg);
+        break;
+      case 'leave':
+        leaveHostRoom(host, client);
+        break;
+      case 'sharing':
+        hostSharing(host, client, msg);
+        break;
+      case 'mic':
+        hostMic(host, client, msg);
+        break;
+      case 'chat':
+        hostChat(host, client, msg);
+        break;
+      case 'signal':
+        hostSignal(host, client, msg);
+        break;
+      case 'view-quality':
+        hostViewQuality(host, client, msg);
+        break;
+      case 'refresh-conns':
+        hostRefreshConns(host, client);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function roomInfo(host) {
+    return {
+      handle: host.handle,
+      name: host.name,
+      visibility: 'private',
+      people: host.peers.size,
+      createdAt: host.createdAt
+    };
+  }
+
+  function destroyHost(host) {
+    if (!host || host.destroyed) return;
+    host.destroyed = true;
+    for (const s of [...host.sessions.values()]) {
+      s.closed = true;
+      try { if (s.conn && s.conn.open) s.conn.close(); } catch { /* ignore */ }
+    }
+    host.sessions.clear();
+    host.peers.clear();
+    try { host.roomPeer?.destroy(); } catch { /* ignore */ }
+    try { host.codePeer?.destroy(); } catch { /* ignore */ }
+    if (activeHost === host) activeHost = null;
+  }
+
+  async function tryStartHost(handle, ownerKey) {
+    const config = readRoomConfig(handle) || {};
+    const name = cleanLine(config.name || '', MAX_ROOM_NAME_LENGTH) || defaultRoomName(handle);
+    let roomPeer;
+    try {
+      roomPeer = await createServerPeer(roomPeerId(handle), 6, 450);
+    } catch (err) {
+      if (err && err.type === 'unavailable-id') {
+        // outra aba já está hospedando esta sala: entra como convidado
+        return null;
+      }
+      throw err;
+    }
+    const host = {
+      handle,
+      key: normHandle(handle),
+      name,
+      visibility: 'private',
+      ownerKey,
+      ownerId: null,
+      createdAt: Number(config.createdAt) || Date.now(),
+      peers: new Map(),
+      sessions: new Map(),
+      messages: [],
+      roomPeer,
+      codePeer: null,
+      destroyed: false
+    };
+    activeHost = host;
+    roomPeer.on('connection', (conn) => acceptPeerConnection(host, conn));
+    startCodePeer(host);
+    window.addEventListener('pagehide', () => destroyHost(host), { once: true });
+    return host;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Sockets estilo WebSocket (usados pelo watch.js como state.ws)       */
+  /* ------------------------------------------------------------------ */
+
+  class FakeSocket {
+    constructor() {
+      this.readyState = 0;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      this._ended = false;
+    }
+    _doOpen() {
+      if (this._ended) return;
+      this.readyState = 1;
+      try {
+        if (typeof this.onopen === 'function') this.onopen({});
+      } catch (err) {
+        console.error('[cosmic live] socket open', err);
+      }
+    }
+    _deliver(msg) {
+      if (this.readyState !== 1) return;
+      try {
+        if (typeof this.onmessage === 'function') this.onmessage({ data: JSON.stringify(msg) });
+      } catch (err) {
+        console.error('[cosmic live] socket message', err);
+      }
+    }
+    _finish() {
+      if (this._ended) return;
+      this._ended = true;
+      this.readyState = 3;
+      try { this._cleanup?.(); } catch { /* ignore */ }
+      try {
+        if (typeof this.onclose === 'function') this.onclose({});
+      } catch { /* ignore */ }
+    }
+    close() {
+      this._finish();
+    }
+    _fail() {
+      this._finish();
+    }
+  }
+
+  class LocalSocket extends FakeSocket {
+    constructor(host) {
+      super();
+      this._host = host;
+      this._session = newClientSession(host, null, true, (msg) => this._deliver(msg));
+      setTimeout(() => this._doOpen(), 0);
+    }
+    send(data) {
+      if (this.readyState !== 1 || !this._session) return;
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+      handleHostMessage(this._host, this._session, msg);
+    }
+    _cleanup() {
+      const session = this._session;
+      this._session = null;
+      if (session) closeSession(this._host, session);
+    }
+  }
+
+  class RemoteSocket extends FakeSocket {
+    constructor(targetId) {
+      super();
+      this._target = targetId;
+      this._conn = null;
+      this._unregister = null;
+      this._timer = null;
+      setTimeout(() => { this._start(); }, 0);
+    }
+    async _start() {
+      if (this._ended) return;
+      let peer;
+      try {
+        peer = await ensureClientPeer();
+      } catch {
+        this._fail();
+        return;
+      }
+      if (this._ended) return;
+
+      this._timer = setTimeout(() => {
+        if (this.readyState === 0) this._fail();
+      }, 15000);
+      this._unregister = markPending(this._target, () => {
+        if (this.readyState === 0) this._fail();
+      });
+
+      let conn;
+      try {
+        conn = peer.connect(this._target, { reliable: true });
+      } catch {
+        this._fail();
+        return;
+      }
+      this._conn = conn;
+
+      conn.on('open', () => {
+        if (this._ended) {
+          try { conn.close(); } catch { /* ignore */ }
+          return;
+        }
+        if (this._timer) {
+          clearTimeout(this._timer);
+          this._timer = null;
+        }
+        if (this._unregister) {
+          this._unregister();
+          this._unregister = null;
+        }
+        this._doOpen();
+      });
+      conn.on('data', (data) => {
+        if (this.readyState !== 1) return;
+        const msg = normalizeData(data);
+        if (msg && typeof msg === 'object') this._deliver(msg);
+      });
+      conn.on('close', () => this._fail());
+      conn.on('error', () => this._fail());
+    }
+    send(data) {
+      if (this.readyState !== 1 || !this._conn) return;
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+      if (!msg || typeof msg !== 'object') return;
+      try {
+        this._conn.send(msg);
+      } catch {
+        this._fail();
+      }
+    }
+    _cleanup() {
+      if (this._timer) {
+        clearTimeout(this._timer);
+        this._timer = null;
+      }
+      if (this._unregister) {
+        this._unregister();
+        this._unregister = null;
+      }
+      const conn = this._conn;
+      this._conn = null;
+      if (conn) {
+        try { conn.removeAllListeners?.(); } catch { /* ignore */ }
+        try { conn.close(); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function createSocket(handle) {
+    const key = normHandle(handle);
+    if (activeHost && !activeHost.destroyed && activeHost.key === key) {
+      return new LocalSocket(activeHost);
+    }
+    return new RemoteSocket(roomPeerId(key));
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Descoberta: peek da sala e resolução de código de 6 dígitos          */
+  /* ------------------------------------------------------------------ */
+
+  function requestPeer(target, request, accept, timeoutMs) {
+    return ensureClientPeer().then((peer) => new Promise((resolve, reject) => {
+      let settled = false;
+      let conn = null;
+      let unregister = null;
+
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (unregister) {
+          unregister();
+          unregister = null;
+        }
+        if (conn) {
+          try { conn.removeAllListeners?.(); } catch { /* ignore */ }
+          try { conn.close(); } catch { /* ignore */ }
+        }
+        fn(arg);
+      };
+
+      const timer = setTimeout(() => {
+        finish(reject, Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
+      }, timeoutMs || 12000);
+
+      unregister = markPending(target, (err) => finish(reject, err));
+
+      try {
+        conn = peer.connect(target, { reliable: true });
+      } catch (err) {
+        finish(reject, normalizeError(err, 'network'));
+        return;
+      }
+
+      conn.on('open', () => {
+        try {
+          conn.send(request);
+        } catch (err) {
+          finish(reject, normalizeError(err, 'network'));
+        }
+      });
+      conn.on('data', (data) => {
+        const msg = normalizeData(data);
+        if (!msg || typeof msg !== 'object') return;
+        if (accept(msg)) {
+          finish(resolve, msg);
+          return;
+        }
+        if (msg.type === 'room-error' || msg.type === 'error') {
+          finish(reject, Object.assign(new Error(msg.message || 'Sala não encontrada.'), { code: msg.reason === 'not-found' ? 'not-found' : 'remote' }));
+        }
+      });
+      conn.on('close', () => {
+        if (!settled) finish(reject, Object.assign(new Error('Conexão fechada.'), { code: 'not-found' }));
+      });
+      conn.on('error', (err) => {
+        if (!settled) finish(reject, normalizeError(err, 'network'));
+      });
+    }));
+  }
+
+  async function peekRoom(handle) {
+    let msg;
+    try {
+      msg = await requestPeer(roomPeerId(handle), { type: 'peek' }, (m) => m.type === 'room-info', 12000);
+    } catch (err) {
+      if (err && (err.code === 'not-found' || err.type === 'peer-unavailable')) {
+        throw Object.assign(new Error('Sala não encontrada'), { code: 'not-found' });
+      }
+      throw err;
+    }
+    const room = msg.room && typeof msg.room === 'object' ? msg.room : {};
+    return {
+      handle: room.handle || handle,
+      name: room.name || defaultRoomName(handle),
+      visibility: 'private',
+      people: Number(msg.people) || 0,
+      createdAt: Number(room.createdAt) || Date.now()
+    };
+  }
+
+  async function resolveCode(code) {
+    const clean = String(code || '').trim();
+    if (!/^\d{6}$/.test(clean)) {
+      throw Object.assign(new Error('Código inválido'), { code: 'invalid' });
+    }
+    let msg;
+    try {
+      msg = await requestPeer(codePeerId(clean), { type: 'code-lookup' }, (m) => m.type === 'code-info', 10000);
+    } catch (err) {
+      if (err && (err.code === 'not-found' || err.type === 'peer-unavailable')) {
+        throw Object.assign(new Error('Sala não encontrada'), { code: 'not-found' });
+      }
+      throw err;
+    }
+    if (!msg || !msg.handle) {
+      throw Object.assign(new Error('Sala não encontrada'), { code: 'not-found' });
+    }
+    return String(msg.handle);
+  }
+
+  async function prepareRoom(inputHandle) {
+    let handle = String(inputHandle || '').trim();
+    if (/^\d{6}$/.test(handle)) {
+      handle = await resolveCode(handle);
+    }
+    handle = normalizeHandleInput(handle);
+    if (!handle) {
+      throw Object.assign(new Error('Link inválido'), { code: 'invalid' });
+    }
+    const key = normHandle(handle);
+    const ownerKey = readOwnerKey(key);
+    if (ownerKey) {
+      const host = await tryStartHost(handle, ownerKey);
+      if (host) return roomInfo(host);
+    }
+    return peekRoom(handle);
+  }
+
+  window.CosmicPeer = {
+    iceServers,
+    prepareRoom,
+    createSocket,
+    resolveCode,
+    // exposto só para depuração/testes
+    _debug: {
+      normHandle,
+      roomPeerId,
+      codePeerId,
+      get activeHost() { return activeHost; }
+    }
+  };
+})();
