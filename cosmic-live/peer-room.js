@@ -14,9 +14,9 @@
   const DEFAULT_ICE = [
     { urls: 'stun:stun.l.google.com:19302' },
     {
-      urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
-      username: 'peerjs',
-      credential: 'peerjsp'
+      urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turns:openrelay.metered.ca:443?transport=tcp'],
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
     }
   ];
 
@@ -252,7 +252,7 @@
         clientPeer = null;
         try { peer.destroy(); } catch { /* ignore */ }
         reject(Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
-      }, 15000);
+      }, 45000);
 
       peer.on('open', () => {
         if (settled) return;
@@ -312,8 +312,15 @@
           if (settled) return;
           settled = true;
           try { peer.destroy(); } catch { /* ignore */ }
+          // PeerJS Cloud às vezes demora/falha na 1ª conexão: tenta de novo
+          // em vez de derrubar a sala (causa do "Não foi possível conectar").
+          if (attempts < 3) {
+            attempts += 1;
+            setTimeout(attempt, retryDelay);
+            return;
+          }
           reject(Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
-        }, 15000);
+        }, 45000);
 
         peer.on('open', () => {
           if (settled) return;
@@ -336,7 +343,11 @@
 
         peer.on('error', (err) => {
           if (settled) return;
-          if (err && err.type === 'unavailable-id' && attempts < maxUnavailableRetries) {
+          const retryable = err && (err.type === 'unavailable-id'
+            || err.type === 'network' || err.type === 'server-error'
+            || err.type === 'socket-error' || err.type === 'socket-closed');
+          const limit = err && err.type === 'unavailable-id' ? maxUnavailableRetries : 3;
+          if (retryable && attempts < limit) {
             attempts += 1;
             settled = true;
             clearTimeout(timer);
@@ -854,7 +865,7 @@
 
       this._timer = setTimeout(() => {
         if (this.readyState === 0) this._fail();
-      }, 15000);
+      }, 45000);
       this._unregister = markPending(this._target, () => {
         if (this.readyState === 0) this._fail();
       });
@@ -955,7 +966,7 @@
 
       const timer = setTimeout(() => {
         finish(reject, Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
-      }, timeoutMs || 12000);
+      }, timeoutMs || 30000);
 
       unregister = markPending(target, (err) => finish(reject, err));
 
@@ -996,7 +1007,7 @@
   async function peekRoom(handle) {
     let msg;
     try {
-      msg = await requestPeer(roomPeerId(handle), { type: 'peek' }, (m) => m.type === 'room-info', 12000);
+      msg = await requestPeer(roomPeerId(handle), { type: 'peek' }, (m) => m.type === 'room-info', 30000);
     } catch (err) {
       if (err && (err.code === 'not-found' || err.type === 'peer-unavailable')) {
         throw Object.assign(new Error('Sala não encontrada'), { code: 'not-found' });
@@ -1020,7 +1031,7 @@
     }
     let msg;
     try {
-      msg = await requestPeer(codePeerId(clean), { type: 'code-lookup' }, (m) => m.type === 'code-info', 10000);
+      msg = await requestPeer(codePeerId(clean), { type: 'code-lookup' }, (m) => m.type === 'code-info', 30000);
     } catch (err) {
       if (err && (err.code === 'not-found' || err.type === 'peer-unavailable')) {
         throw Object.assign(new Error('Sala não encontrada'), { code: 'not-found' });

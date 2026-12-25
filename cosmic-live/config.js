@@ -1,7 +1,7 @@
 // cosmic live — configuração do modo estático (GitHub Pages).
 //
 // Sinalização: PeerJS Cloud (0.peerjs.com), serviço público e gratuito, sem cadastro.
-// STUN/TURN: servidores públicos gratuitos do PeerJS + STUN do Google.
+// STUN do Google + TURN público gratuito do OpenRelay (o TURN do PeerJS foi desligado).
 // Se um dia quiser usar um TURN seu, troque/adiciona entradas em iceServers.
 window.COSMIC_STATIC = {
   peer: {
@@ -15,13 +15,12 @@ window.COSMIC_STATIC = {
     { urls: 'stun:stun.l.google.com:19302' },
     {
       urls: [
-        'turn:eu-0.turn.peerjs.com:3478',
-        'turn:eu-0.turn.peerjs.com:3478?transport=tcp',
-        'turn:us-0.turn.peerjs.com:3478',
-        'turn:us-0.turn.peerjs.com:3478?transport=tcp'
+        'turn:openrelay.metered.ca:80',
+        'turn:openrelay.metered.ca:443',
+        'turns:openrelay.metered.ca:443?transport=tcp'
       ],
-      username: 'peerjs',
-      credential: 'peerjsp'
+      username: 'openrelayproject',
+      credential: 'openrelayproject'
     }
   ]
 };

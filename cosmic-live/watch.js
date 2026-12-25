@@ -301,7 +301,19 @@ async function init() {
   let info;
   if (IS_STATIC) {
     try {
-      info = await window.CosmicPeer.prepareRoom(inputHandle);
+      // PeerJS Cloud pode demorar/falhar na 1ª conexão: tenta até 3x
+      // antes de mostrar erro (não desiste na primeira).
+      let lastErr;
+      for (let i = 0; i < 3 && !info; i++) {
+        try {
+          info = await window.CosmicPeer.prepareRoom(inputHandle);
+        } catch (err) {
+          lastErr = err;
+          if (err && err.code === 'not-found') throw err;
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+      if (!info) throw lastErr;
     } catch (err) {
       if (err && err.code === 'not-found') {
         showFatalError('Sala não encontrada', 'Essa sala não existe mais ou o link está incorreto. Confira com quem te convidou.');
