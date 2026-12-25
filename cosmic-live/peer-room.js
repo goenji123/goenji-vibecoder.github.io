@@ -40,7 +40,16 @@
     return JSON.parse(JSON.stringify(list));
   }
 
-  function peerOptions() {
+  function stableToken(id) {
+    try {
+      const k = 'cosmic:peertoken:' + id;
+      let t = sessionStorage.getItem(k);
+      if (!t) { t = uuid().replace(/-/g, ''); sessionStorage.setItem(k, t); }
+      return t;
+    } catch { return undefined; }
+  }
+
+  function peerOptions(id) {
     const extra = cfg.peer && typeof cfg.peer === 'object' ? cfg.peer : {};
     const extraConfig = extra.config && typeof extra.config === 'object' ? extra.config : {};
     return {
@@ -50,6 +59,7 @@
       path: '/',
       debug: 0,
       ...extra,
+      ...(id ? { token: stableToken(id) } : {}),
       config: { ...extraConfig, iceServers: iceServers() }
     };
   }
@@ -234,6 +244,9 @@
   function ensureClientPeer() {
     if (clientPeer && !clientPeer.destroyed) {
       if (clientPeer.open) return Promise.resolve(clientPeer);
+    } else {
+      clientPeer = null;
+      clientPeerPromise = null;
     }
     if (clientPeerPromise) return clientPeerPromise;
 
@@ -303,7 +316,7 @@
         let settled = false;
         let peer;
         try {
-          peer = new Peer(id, peerOptions());
+          peer = new Peer(id, peerOptions(id));
         } catch (err) {
           reject(normalizeError(err, 'peer-error'));
           return;
@@ -320,7 +333,7 @@
             return;
           }
           reject(Object.assign(new Error('Tempo esgotado conectando ao PeerJS.'), { code: 'timeout' }));
-        }, 45000);
+        }, 12000);
 
         peer.on('open', () => {
           if (settled) return;
@@ -370,7 +383,7 @@
     if (!/^\d{6}$/.test(code)) return;
     let peer;
     try {
-      peer = new Peer(codePeerId(code), peerOptions());
+      peer = new Peer(codePeerId(code), peerOptions(codePeerId(code)));
     } catch { return; }
     host.codePeer = peer;
     peer.on('connection', (conn) => {
