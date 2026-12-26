@@ -20,7 +20,7 @@ const chatEmptyEl = $('chat-empty');
 // Versão do protocolo de mídia: vai no register e volta no peerView; se
 // alguém estiver com aba antiga (cache), o outro lado avisa em vez de
 // ficar no spinner sem explicação.
-const PROTO = 'tela4';
+const PROTO = 'tela5';
 // Caixa de entrada direta de mídia (media-signal.js): mediaId estável
 // nesta página, sobrevive a reconexões da sala.
 const MY_MEDIA_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
