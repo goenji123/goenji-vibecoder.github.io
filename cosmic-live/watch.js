@@ -547,7 +547,23 @@ function connect() {
   ws.onopen = () => {
     opened = true;
     state.reconnectAttempts = 0;
-    send({ type: 'register', name: state.desiredName, mediaId: MY_MEDIA_ID, proto: PROTO });
+    const sendRegister = () => {
+      if (state.joined || state.ws !== ws) return;
+      send({ type: 'register', name: state.desiredName, mediaId: MY_MEDIA_ID, proto: PROTO });
+      // register/join perdidos (host ainda não assinou o tópico MQTT,
+      // QoS1 sem assinante some) não podem travar a entrada pra sempre
+      if (state.selfId) send({ type: 'join', room: state.handle, ownerKey: state.ownerKey || undefined });
+    };
+    sendRegister();
+    if (state.registerTimer) clearInterval(state.registerTimer);
+    state.registerTimer = setInterval(() => {
+      if (state.joined || state.ws !== ws) {
+        clearInterval(state.registerTimer);
+        state.registerTimer = null;
+        return;
+      }
+      sendRegister();
+    }, 3000);
   };
 
   ws.onmessage = (event) => {
