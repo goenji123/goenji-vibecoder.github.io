@@ -943,6 +943,15 @@ function participantIcons(entry) {
   return icons.join('');
 }
 
+let diagStyleInjected = false;
+function ensureDiagStyle() {
+  if (diagStyleInjected) return;
+  diagStyleInjected = true;
+  const st = document.createElement('style');
+  st.textContent = '.person{flex-wrap:wrap}.person:has(.person-diag){border-radius:16px;align-items:flex-start;max-width:min(320px,92vw)}.person-diag{flex-basis:100%;order:4;font-size:10px;line-height:1.35;opacity:.75;word-break:break-word;padding:2px 4px 4px 34px}';
+  document.head.append(st);
+}
+
 function renderParticipants() {
   const list = $('people-list');
   list.textContent = '';
@@ -990,6 +999,7 @@ function renderParticipants() {
     icons.innerHTML = participantIcons(entry);
 
     pill.append(avatar, name, icons);
+    ensureDiagStyle();
     const diag = !entry.isSelf && peerDiag.get(entry.id);
     if (diag && diag.summary) {
       const d = document.createElement('span');
@@ -1115,7 +1125,7 @@ function diagFor(peerId, media) {
   const key = `${peerId}:${media}`;
   let d = mediaDiag.get(key);
   if (!d) {
-    d = { offers: 0, remoteDesc: 0, answers: 0, candRecv: 0, candAdded: 0, candErr: 0, localCand: 0, lastError: '' };
+    d = { offers: 0, remoteDesc: 0, answers: 0, candRecv: 0, candAdded: 0, candErr: 0, localCand: 0, embedded: 0, gather: '-', policy: '-', lastError: '' };
     mediaDiag.set(key, d);
   }
   return d;
@@ -1129,7 +1139,7 @@ function diagSummary(peerId, media) {
   }
   const transport = (state.ws && state.ws._transport) || '?';
   const brokers = mediaChannel ? mediaChannel.brokersUp() : 0;
-  return `ICE:${ice} sinal:${sinal} ofertas:${d.offers} desc:${d.remoteDesc} resp:${d.answers} cand:${d.candAdded}/${d.candRecv} err:${d.candErr} via:${transport} brokers:${brokers}${d.lastError ? ' erro:' + d.lastError : ''}`;
+  return `ICE:${ice} sinal:${sinal} ofertas:${d.offers} desc:${d.remoteDesc} resp:${d.answers} cand:${d.candAdded}/${d.candRecv} emb:${d.embedded} loc:${d.localCand} gather:${d.gather} pol:${d.policy} err:${d.candErr} via:${transport} brokers:${brokers}${d.lastError ? ' erro:' + d.lastError : ''}`;
 }
 function reportDiag(peerId, media) {
   if (!state.joined || peerId === state.selfId) return;
@@ -1302,6 +1312,8 @@ function closeConn(map, connId) {
   map.delete(connId);
   if (conn.offerTimer) clearInterval(conn.offerTimer);
   if (conn.answerTimer) clearInterval(conn.answerTimer);
+  if (conn.candTimer) clearInterval(conn.candTimer);
+  if (conn.relayZeroTimer) clearTimeout(conn.relayZeroTimer);
   if (conn.connectWatchdog) clearTimeout(conn.connectWatchdog);
   try { conn.pc.onicecandidate = null; conn.pc.ontrack = null; } catch { /* ignore */ }
   try { conn.pc.close(); } catch { /* ignore */ }
@@ -1435,6 +1447,37 @@ function scheduleIncomingRecovery(peerId, media) {
   }, delay);
 }
 
+/* Nao-trickle (tela5): a oferta/answer que o codigo antigo mandava tinha
+   ZERO candidatos embutidos (snapshot logo apos setLocalDescription) e o
+   trickle era o unico caminho — no aparelho real os candidatos nao
+   chegaram em nenhum sentido (cand:0/0, ICE:new pra sempre), mesmo com
+   oferta/answer atravessando. Agora espera o gathering (complete ou
+   timeout) antes de capturar o SDP: os candidatos vao EMBUTIDOS na
+   descricao, que comprovadamente atravessa. Trickle avulso continua
+   como reforco pra candidato tardio. Servidor ICE morto trava o
+   gathering por >8s, entao o timeout e obrigatorio. */
+const ICE_GATHER_TIMEOUT_MS = 2500;
+function waitIceGathering(pc, timeoutMs = ICE_GATHER_TIMEOUT_MS) {
+  if (!pc || pc.iceGatheringState === 'complete') return Promise.resolve('complete');
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (how) => {
+      if (done) return;
+      done = true;
+      try { pc.removeEventListener('icegatheringstatechange', check); } catch { /* ignore */ }
+      resolve(how);
+    };
+    const check = () => { if (pc.iceGatheringState === 'complete') finish('complete'); };
+    try { pc.addEventListener('icegatheringstatechange', check); } catch { /* ignore */ }
+    setTimeout(() => finish('timeout'), timeoutMs);
+    check();
+  });
+}
+function embeddedCandidateCount(sdp) {
+  if (typeof sdp !== 'string') return 0;
+  return (sdp.match(/^a=candidate:/gm) || []).length;
+}
+
 async function startOutgoingForPeer(peerId, kind) {
   if (!state.joined || !peerId || peerId === state.selfId) return;
   const tracks = tracksFor(kind);
@@ -1461,6 +1504,14 @@ async function startOutgoingForPeer(peerId, kind) {
     return;
   }
   const conn = { pc, peerId, media: kind, pending: [], localCandidates: [] };
+  const outDiag = diagFor(peerId, kind);
+  outDiag.policy = (!relayZeroFallback && (forceRelayActive() || relayOnlyNextAttempt)) ? 'relay' : 'direto';
+  conn.relayOnly = outDiag.policy === 'relay';
+  try {
+    pc.addEventListener('icecandidateerror', (ev) => {
+      outDiag.lastError = 'icecand:' + (ev && ev.errorCode ? ev.errorCode : 'erro');
+    });
+  } catch { /* ignore */ }
   outConns.set(connId, conn);
   adoptOrphanCandidates(connId, conn);
 
@@ -1494,6 +1545,8 @@ async function startOutgoingForPeer(peerId, kind) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     applyQualityToConn(conn);
+    outDiag.gather = await waitIceGathering(pc);
+    if (outConns.get(connId)?.pc !== pc) return; // refeita/fechada durante a espera
     const epochKey = `${peerId}:${kind}`;
     // base temporal: epoch nunca volta pra 1 quando o convidado reconecta
     // (antes as ofertas novas eram descartadas como "velhas" pelo guard)
@@ -1522,6 +1575,35 @@ async function startOutgoingForPeer(peerId, kind) {
         sendSignal(peerId, { kind: 'candidates', connId, list: conn.localCandidates });
       }
     }, 4000);
+    // Lote de candidatos reenviado ate o ICE comecar a checar, independente
+    // da answer (antes o host so reenviava junto do reenvio da oferta e,
+    // quando a answer chegava, nunca mais — candidato perdido era definitivo)
+    let candResends = 0;
+    conn.candTimer = setInterval(() => {
+      const ice = pc.iceConnectionState;
+      if (outConns.get(connId)?.pc !== pc || ice === 'checking' || ice === 'connected' ||
+          ice === 'completed' || candResends >= 6) {
+        clearInterval(conn.candTimer);
+        conn.candTimer = null;
+        return;
+      }
+      candResends += 1;
+      if (conn.localCandidates.length) {
+        sendSignal(peerId, { kind: 'candidates', connId, list: conn.localCandidates });
+      }
+    }, 4000);
+    // Relay-only com ZERO candidatos = TURN nao concedeu (staticauth morto
+    // ou forceRelay persistido): nao espera 14s de spinner, refaz direto ja
+    if (conn.relayOnly) {
+      conn.relayZeroTimer = setTimeout(() => {
+        if (outConns.get(connId)?.pc !== pc) return;
+        if (conn.localCandidates.length > 0 || pc.iceConnectionState === 'connected') return;
+        outDiag.lastError = 'relay-sem-candidato';
+        relayZeroFallback = true;
+        toast('Relay não respondeu: tentando conexão direta…');
+        redoOutgoing(peerId, kind);
+      }, 5000);
+    }
     // ICE preso em checking nunca vira failed sozinho em alguns casos:
     // se não conectar em 14s, refaz (alternando relay nas tentativas pares)
     conn.connectWatchdog = setTimeout(() => {
@@ -1654,6 +1736,12 @@ async function handleSignal(from, data) {
           return;
         }
         conn = { pc, peerId: from, media, pending: [], localCandidates: [] };
+        diag.policy = 'direto';
+        try {
+          pc.addEventListener('icecandidateerror', (ev) => {
+            diag.lastError = 'icecand:' + (ev && ev.errorCode ? ev.errorCode : 'erro');
+          });
+        } catch { /* ignore */ }
         inConns.set(connId, conn);
         adoptOrphanCandidates(connId, conn);
         pc.onicecandidate = (ev) => {
@@ -1703,12 +1791,15 @@ async function handleSignal(from, data) {
           }
           return;
         }
+        diag.embedded = embeddedCandidateCount(desc.sdp);
         await conn.pc.setRemoteDescription({ type: 'offer', sdp: desc.sdp });
         diag.remoteDesc += 1;
         preferSafeCodecs(conn.pc);
         flushPending(conn);
         const answer = await conn.pc.createAnswer();
         await conn.pc.setLocalDescription(answer);
+        diag.gather = await waitIceGathering(conn.pc);
+        if (inConns.get(connId)?.pc !== conn.pc) return; // substituida durante a espera
         const answerMsg = {
           kind: 'description',
           connId,
@@ -1773,6 +1864,8 @@ async function handleSignal(from, data) {
       if (!conn) {
         // MQTT multi-broker entrega fora de ordem: candidato pode chegar
         // antes da oferta. Guardar e aplicar quando a conexão nascer.
+        // Conta no diag: cand:0/0 tem que significar zero de verdade.
+        diagFor(from, 'screen').candRecv += 1;
         bufferOrphanCandidate(connId, candidate);
         continue;
       }
@@ -1811,6 +1904,7 @@ function hasTurnServer(servers) {
 }
 
 let relayOnlyNextAttempt = false;
+let relayZeroFallback = false; // relay rendeu 0 candidatos: proxima tentativa vai direta mesmo com forceRelay ligado
 function forceRelayActive() {
   return Boolean(quality.forceRelay && state.iceHasTurn);
 }
@@ -1832,7 +1926,8 @@ function rtcConfig(incoming = false) {
     rtcpMuxPolicy: 'require',
     iceCandidatePoolSize: 4
   };
-  if (!incoming && (forceRelayActive() || relayOnlyNextAttempt)) config.iceTransportPolicy = 'relay';
+  if (!incoming && !relayZeroFallback && (forceRelayActive() || relayOnlyNextAttempt)) config.iceTransportPolicy = 'relay';
+  if (!incoming && relayZeroFallback) relayZeroFallback = false; // vale so pra uma tentativa
   return config;
 }
 
