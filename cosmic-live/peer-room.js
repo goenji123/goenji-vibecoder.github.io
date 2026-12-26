@@ -488,6 +488,10 @@
       sharing: emptySharing(),
       chatTimes: [],
       refreshAt: 0,
+      mediaId: null,
+      proto: null,
+      lastSeen: Date.now(),
+      sendQueue: [],
       closed: false
     };
     host.sessions.set(session.id, session);
@@ -516,23 +520,47 @@
     } catch { /* ignore */ }
   }
 
-  function sessionSend(session, msg) {
-    if (!session || session.closed) return;
+  function sessionSendNow(session, msg) {
     if (session.local) {
       if (typeof session.deliver === 'function') {
-        try { session.deliver(msg); } catch { /* ignore */ }
+        try { session.deliver(msg); return true; } catch { return false; }
       }
-      return;
+      return false;
     }
     if (typeof session.sendFn === 'function') {
-      try { session.sendFn(msg); } catch { /* ignore */ }
-      return;
+      try { return session.sendFn(msg) > 0; } catch { return false; }
     }
     const conn = session.conn;
-    if (!conn) return;
+    if (!conn) return false;
     try {
-      if (conn.open) conn.send(msg);
+      if (peerConnectionOpen(conn)) { conn.send(msg); return true; }
     } catch { /* ignore */ }
+    return false;
+  }
+
+  function sessionSend(session, msg) {
+    if (!session || session.closed) return false;
+    if (sessionSendNow(session, msg)) return true;
+    // Antes: conn fechado/broker fora do ar = mensagem perdida sem rastro
+    // (oferta/candidato sumiam). Agora enfileira e tenta de novo por ~30s.
+    if (session.sendQueue.length < 100) {
+      session.sendQueue.push({ msg, ts: Date.now() });
+      if (!session._queueTimer) {
+        session._queueTimer = setInterval(() => {
+          if (session.closed || !session.sendQueue.length) {
+            clearInterval(session._queueTimer);
+            session._queueTimer = null;
+            return;
+          }
+          const now = Date.now();
+          session.sendQueue = session.sendQueue.filter((item) => {
+            if (now - item.ts > 30000) return false;
+            return !sessionSendNow(session, item.msg);
+          });
+        }, 2000);
+      }
+    }
+    return false;
   }
 
   function broadcast(host, msg, exceptId) {
@@ -549,6 +577,8 @@
       nameColor: client.nameColor,
       mic: client.mic,
       sharing: { ...client.sharing },
+      mediaId: client.mediaId || null,
+      proto: client.proto || null,
       owner: host.ownerId === client.id
     };
   }
@@ -572,6 +602,10 @@
   }
 
   function hostRegister(host, client, msg) {
+    if (typeof msg.mediaId === 'string' && /^[a-zA-Z0-9-]{8,64}$/.test(msg.mediaId)) {
+      client.mediaId = msg.mediaId;
+    }
+    if (typeof msg.proto === 'string') client.proto = cleanLine(msg.proto, 24) || null;
     const name = cleanLine(msg.name, MAX_NAME_LENGTH);
     if (!name) {
       sessionSend(client, { type: 'register-error', retryable: true, message: 'Escolha um nome para entrar.' });
@@ -626,9 +660,18 @@
       sendHostJoinError(host, client, host.handle, 'full', 'A sala está cheia. Tente novamente mais tarde.');
       return;
     }
-    if ([...host.peers.values()].some((p) => p.name.toLowerCase() === client.name.toLowerCase())) {
-      sendHostJoinError(host, client, host.handle, 'name-taken', 'Já tem alguém com esse nome na sala. Escolha outro.');
-      return;
+    const sameName = [...host.peers.values()].find(
+      (p) => p.id !== client.id && p.name.toLowerCase() === client.name.toLowerCase()
+    );
+    if (sameName) {
+      // sessão MQTT fantasma (aba fechada sem bye, sem heartbeat há >25s)
+      // não pode bloquear o rejoin nem receber as ofertas no lugar do vivo
+      const ghost = typeof sameName.sendFn === 'function' && Date.now() - (sameName.lastSeen || 0) > 25000;
+      if (ghost) closeSession(host, sameName);
+      else {
+        sendHostJoinError(host, client, host.handle, 'name-taken', 'Já tem alguém com esse nome na sala. Escolha outro.');
+        return;
+      }
     }
 
     client.mic = false;
@@ -657,6 +700,8 @@
       nameColor: client.nameColor,
       mic: client.mic,
       sharing: { ...client.sharing },
+      mediaId: client.mediaId || null,
+      proto: client.proto || null,
       owner: host.ownerId === client.id
     }, client.id);
 
@@ -731,7 +776,7 @@
     if (!target || target === client) return;
     const data = msg.data;
     if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-    if (data.kind !== 'description' && data.kind !== 'candidate' && data.kind !== 'restart-request') return;
+    if (data.kind !== 'description' && data.kind !== 'candidate' && data.kind !== 'candidates' && data.kind !== 'restart-request' && data.kind !== 'diag') return;
     sessionSend(target, { type: 'signal', from: client.id, data });
   }
 
@@ -757,6 +802,8 @@
 
   function handleHostMessage(host, client, msg) {
     if (!host || host.destroyed || !client || client.closed) return;
+    client.lastSeen = Date.now();
+    if (msg.type === 'ping') return;
     if (msg.type === 'peek') {
       if (client.joined) return;
       sessionSend(client, {
@@ -918,9 +965,7 @@
       let session = host.mqttSessions.get(clientId);
       if (!session || session.closed) {
         session = newClientSession(host, null, false, null);
-        session.sendFn = (msg) => {
-          bus.publish(topics.guest(clientId), { id: uuid(), from: 'host', msg });
-        };
+        session.sendFn = (msg) => bus.publish(topics.guest(clientId), { id: uuid(), from: 'host', msg });
         host.mqttSessions.set(clientId, session);
         // sessão que nunca entra (peek) expira sozinha
         session._expire = setTimeout(() => {
@@ -949,7 +994,19 @@
     const ok = await bus.waitUp(12000);
     if (ok) {
       publishPresence();
-      host._presenceTimer = setInterval(() => { if (!host.destroyed) publishPresence(); }, 30000);
+      host._presenceTimer = setInterval(() => {
+        if (host.destroyed) return;
+        publishPresence();
+        // sessão MQTT que entrou e sumiu (sem heartbeat há >75s) expira:
+        // antes ficava fantasma na sala recebendo ofertas pra tópico morto
+        const now = Date.now();
+        for (const [cid, sess] of [...host.mqttSessions]) {
+          if (sess.joined && now - (sess.lastSeen || 0) > 75000) {
+            host.mqttSessions.delete(cid);
+            closeSession(host, sess);
+          }
+        }
+      }, 30000);
     }
     return ok;
   }
@@ -1004,6 +1061,7 @@
   class LocalSocket extends FakeSocket {
     constructor(host) {
       super();
+      this._transport = 'local';
       this._host = host;
       this._session = newClientSession(host, null, true, (msg) => this._deliver(msg));
       setTimeout(() => this._doOpen(), 0);
@@ -1025,6 +1083,7 @@
   class RemoteSocket extends FakeSocket {
     constructor(targetId) {
       super();
+      this._transport = 'peerjs';
       this._target = targetId;
       this._conn = null;
       this._unregister = null;
@@ -1116,6 +1175,8 @@
   class MqttSocket extends FakeSocket {
     constructor(handle) {
       super();
+      this._transport = 'mqtt';
+      this._preOpen = [];
       this._handle = handle;
       this._clientId = uuid();
       this._bus = null;
@@ -1130,21 +1191,27 @@
       const bus = new window.CosmicMqtt.Bus('guest');
       this._bus = bus;
       bus.on(this._topics.mine, (env) => {
-        if (this.readyState !== 1 || !env || !env.msg) return;
+        if (!env || !env.msg) return;
+        // antes: mensagem pré-open era descartada (e envenenava o dedup)
+        if (this.readyState !== 1) {
+          if (this._preOpen.length < 100) this._preOpen.push(env.msg);
+          return;
+        }
         this._deliver(env.msg);
       });
       const ok = await bus.waitUp(15000);
       if (this._ended) return;
       if (!ok) { this._fail(); return; }
       this._doOpen();
+      const queued = this._preOpen.splice(0);
+      for (const msg of queued) this._deliver(msg);
     }
     send(data) {
       if (this.readyState !== 1 || !this._bus) return;
       let msg;
       try { msg = JSON.parse(data); } catch { return; }
       if (!msg || typeof msg !== 'object') return;
-      const sent = this._bus.publish(this._topics.toHost, { id: uuid(), from: this._clientId, msg });
-      if (!sent) this._fail();
+      this._bus.publish(this._topics.toHost, { id: uuid(), from: this._clientId, msg });
     }
     _cleanup() {
       try {

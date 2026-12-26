@@ -95,6 +95,7 @@
       this.packetId = 1;
       this.buffer = new Uint8Array(0);
       this.subscriptions = new Map(); // topic -> qos
+      this.inflight = new Map(); // packetId -> {topic,payload,ts,retries}
       this.pingTimer = null;
       this.retryMs = 1000;
     }
@@ -178,7 +179,10 @@
           if (this.pingTimer) clearInterval(this.pingTimer);
           this.pingTimer = setInterval(() => {
             try { this.ws && this.ws.readyState === 1 && this.ws.send(packet(0xc0, new Uint8Array(0))); } catch { /* ignore */ }
+            this._resendInflight();
           }, 20000);
+          // QoS1 sem PUBACK de antes da queda: reenvia nesta conexão nova
+          this._resendInflight(true);
           if (this.handlers.onUp) this.handlers.onUp(this);
         } else {
           try { this.ws.close(); } catch { /* ignore */ }
@@ -202,7 +206,11 @@
         }
         if (this.handlers.onMessage) this.handlers.onMessage(topic, payload, this);
       }
-      // PUBACK/SUBACK/PINGRESP: nada a fazer
+      if (type === 4) { // PUBACK: broker confirmou o QoS1
+        if (body.length >= 2) this.inflight.delete((body[0] << 8) | body[1]);
+        return;
+      }
+      // SUBACK/PINGRESP: nada a fazer
     }
 
     _nextPacketId() {
@@ -236,9 +244,37 @@
       const typeByte = 0x30 | (qos << 1) | retain;
       try {
         this.ws.send(packet(typeByte, concat(parts)));
+        // QoS1 de verdade: sem PUBACK em ~7s, reenvia (dedupe por env.id
+        // no destino protege contra duplicata). Antes o PUBACK era
+        // ignorado e publish perdido em broker público sumia em silêncio.
+        if (qos === 1 && !retain) {
+          this.inflight.set(pid, { topic, payload: payloadStr, ts: Date.now(), retries: 0 });
+          if (this.inflight.size > 200) {
+            const first = this.inflight.keys().next().value;
+            this.inflight.delete(first);
+          }
+        }
         return true;
       } catch {
         return false;
+      }
+    }
+
+    _resendInflight(force = false) {
+      if (!this.up || !this.ws || this.ws.readyState !== 1) return;
+      const now = Date.now();
+      for (const [pid, item] of [...this.inflight]) {
+        if (!force && now - item.ts < 7000) continue;
+        if (item.retries >= 4) { this.inflight.delete(pid); continue; }
+        this.inflight.delete(pid);
+        item.retries += 1;
+        item.ts = now;
+        const npid = this._nextPacketId();
+        const parts = [utf8Field(item.topic), new Uint8Array([(npid >> 8) & 0xff, npid & 0xff]), enc.encode(item.payload)];
+        try {
+          this.ws.send(packet(0x32, concat(parts))); // PUBLISH QoS1
+          this.inflight.set(npid, item);
+        } catch { /* próxima rodada tenta */ }
       }
     }
 
@@ -260,6 +296,7 @@
       this.seen = new Map(); // msgId -> ts (dedupe entre brokers)
       this.listeners = []; // {topic, fn(payloadObj, envelope)}
       this.upCount = 0;
+      this.outbox = []; // publishes sem broker de pé: fila com retry
       this._upWaiters = [];
       this.closed = false;
       for (const url of BROKERS) {
@@ -267,6 +304,7 @@
           onMessage: (topic, payload) => this._onMessage(topic, payload),
           onUp: () => {
             this.upCount += 1;
+            this._flushOutbox();
             const waiters = this._upWaiters.splice(0);
             for (const w of waiters) w(true);
           },
@@ -282,15 +320,20 @@
       try { env = JSON.parse(payload); } catch { return; }
       if (!env || typeof env !== 'object' || !env.id) return;
       if (this.seen.has(env.id)) return;
+      // dedupe só DEPOIS de entregar: antes, a 1ª cópia descartada a
+      // jusante envenenava as cópias dos outros brokers/redeliveries
+      let delivered = false;
+      for (const l of this.listeners) {
+        if (l.topic === topic) {
+          delivered = true;
+          try { l.fn(env); } catch (err) { console.warn('[cosmic live] mqtt listener', err); }
+        }
+      }
+      if (!delivered) return;
       this.seen.set(env.id, Date.now());
       if (this.seen.size > 2000) {
         const cutoff = Date.now() - 60000;
         for (const [k, ts] of this.seen) if (ts < cutoff) this.seen.delete(k);
-      }
-      for (const l of this.listeners) {
-        if (l.topic === topic) {
-          try { l.fn(env); } catch (err) { console.warn('[cosmic live] mqtt listener', err); }
-        }
       }
     }
 
@@ -303,7 +346,29 @@
       const payload = JSON.stringify(envelope);
       let sent = 0;
       for (const c of this.conns) if (c.publish(topic, payload, opts)) sent += 1;
+      if (sent === 0 && !this.closed) {
+        // nenhum broker de pé agora: enfileira em vez de perder a
+        // mensagem (oferta/candidato sumia sem rastro). Retorna 1 =
+        // aceito na fila; o flush acontece quando um broker subir.
+        if (this.outbox.length < 100) {
+          this.outbox.push({ topic, payload, opts, ts: Date.now() });
+          return 1;
+        }
+      }
       return sent;
+    }
+
+    _flushOutbox() {
+      if (!this.outbox.length) return;
+      const now = Date.now();
+      const keep = [];
+      for (const item of this.outbox) {
+        if (now - item.ts > 90000) continue; // velho demais, descarta
+        let sent = 0;
+        for (const c of this.conns) if (c.publish(item.topic, item.payload, item.opts)) sent += 1;
+        if (sent === 0) keep.push(item);
+      }
+      this.outbox = keep;
     }
 
     waitUp(timeoutMs) {

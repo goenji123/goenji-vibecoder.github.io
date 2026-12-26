@@ -9,6 +9,9 @@
 // username=validade e credential=HMAC-SHA1(segredo público, username).
 // Se um dia quiser usar um TURN seu, troque/adiciona entradas em iceServers.
 window.COSMIC_STATIC = {
+  // sinalização de mídia: 'mqtt-direct' (tópico por peer, sem repasse do
+  // host) ou 'host-relay' (caminho antigo, rollback de 1 linha)
+  mediaSignal: 'mqtt-direct',
   peer: {
     host: '0.peerjs.com',
     port: 443,

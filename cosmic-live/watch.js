@@ -17,6 +17,21 @@ const screens = {
 const MAX_CHAT_MESSAGES = 200;
 const chatEmptyEl = $('chat-empty');
 
+// Versão do protocolo de mídia: vai no register e volta no peerView; se
+// alguém estiver com aba antiga (cache), o outro lado avisa em vez de
+// ficar no spinner sem explicação.
+const PROTO = 'tela4';
+// Caixa de entrada direta de mídia (media-signal.js): mediaId estável
+// nesta página, sobrevive a reconexões da sala.
+const MY_MEDIA_ID = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+  ? crypto.randomUUID()
+  : `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+let mediaChannel = null;
+let mediaChannelHandle = '';
+const pendingMediaSignals = []; // [fromMediaId, data] sem peer conhecido ainda
+const peerDiag = new Map(); // peerId -> último diag reportado por ele
+let protoWarned = false;
+
 const state = {
   handle: '',
   room: null,
@@ -419,12 +434,107 @@ function send(message) {
   return false;
 }
 
+const signalOutbox = []; // sinais que não saíram: retry por ~30s
+let signalOutboxTimer = null;
+
 function sendSignal(to, data) {
-  send({ type: 'signal', to, data });
+  // Caminho principal (tela4): direto pro tópico MQTT do peer, sem
+  // repasse do host e sem depender do transporte da sala. Fallback:
+  // repasse pelo host (transporte da sala), como antes.
+  const peer = state.peers.get(to);
+  const directOff = window.COSMIC_STATIC && window.COSMIC_STATIC.mediaSignal === 'host-relay';
+  if (!directOff && mediaChannel && peer && peer.mediaId && mediaChannel.brokersUp() > 0) {
+    if (mediaChannel.sendSignal(peer.mediaId, data) > 0) return true;
+  }
+  if (send({ type: 'signal', to, data })) return true;
+  // nada saiu: enfileira em vez de perder (antes o retorno era ignorado)
+  if (signalOutbox.length < 100) {
+    signalOutbox.push({ to, data, ts: Date.now() });
+    if (!signalOutboxTimer) {
+      signalOutboxTimer = setInterval(() => {
+        const now = Date.now();
+        for (let i = signalOutbox.length - 1; i >= 0; i--) {
+          const item = signalOutbox[i];
+          if (now - item.ts > 30000) { signalOutbox.splice(i, 1); continue; }
+          const p2 = state.peers.get(item.to);
+          let ok = false;
+          if (mediaChannel && p2 && p2.mediaId && mediaChannel.brokersUp() > 0) {
+            ok = mediaChannel.sendSignal(p2.mediaId, item.data) > 0;
+          }
+          if (!ok) ok = send({ type: 'signal', to: item.to, data: item.data });
+          if (ok) signalOutbox.splice(i, 1);
+        }
+        if (!signalOutbox.length) {
+          clearInterval(signalOutboxTimer);
+          signalOutboxTimer = null;
+        }
+      }, 2000);
+    }
+  }
+  return false;
+}
+
+function sessionIdForMediaId(mediaId) {
+  for (const p of state.peers.values()) if (p.mediaId === mediaId) return p.id;
+  return null;
+}
+
+function onDirectSignal(fromMediaId, data) {
+  if (!data || typeof data !== 'object') return;
+  const from = sessionIdForMediaId(fromMediaId);
+  if (!from) {
+    // peer ainda não apareceu na lista (room-state a caminho): guarda
+    if (pendingMediaSignals.length < 100) pendingMediaSignals.push([fromMediaId, data]);
+    return;
+  }
+  if (!state.joined) {
+    if (pendingSignals.length < 200) pendingSignals.push([from, data]);
+    return;
+  }
+  queueSignal(from, data);
+}
+
+function onDirectAck(fromMediaId, data) {
+  const from = sessionIdForMediaId(fromMediaId);
+  if (!from || !data) return;
+  const prev = peerDiag.get(from) || {};
+  peerDiag.set(from, { ...prev, lastAck: `${data.stage || '?'} ${new Date().toLocaleTimeString('pt-BR')}` });
+  renderParticipants();
+}
+
+function ensureMediaChannel() {
+  if (!IS_STATIC || !window.CosmicMediaSignal || !state.handle) return;
+  if (mediaChannel && mediaChannelHandle === state.handle) return;
+  try { mediaChannel?.close(); } catch { /* ignore */ }
+  mediaChannelHandle = state.handle;
+  mediaChannel = window.CosmicMediaSignal.create({
+    handle: state.handle,
+    mediaId: MY_MEDIA_ID,
+    onSignal: onDirectSignal,
+    onAck: onDirectAck
+  });
+}
+
+function drainPendingMediaSignals() {
+  if (!pendingMediaSignals.length) return;
+  const keep = [];
+  for (const [fromMediaId, data] of pendingMediaSignals.splice(0)) {
+    const from = sessionIdForMediaId(fromMediaId);
+    if (from && state.joined) queueSignal(from, data);
+    else if (from) pendingSignals.push([from, data]);
+    else keep.push([fromMediaId, data]);
+  }
+  pendingMediaSignals.push(...keep.slice(-100));
 }
 
 function connect() {
   clearTimeout(state.reconnectTimer);
+  ensureMediaChannel();
+  // estado de sinalização de uma entrada anterior não pode envenenar a
+  // próxima (epoch visto, órfãos e buffer pré-joined velhos)
+  seenOfferEpochs.clear();
+  orphanCandidates.clear();
+  pendingSignals.length = 0;
   try {
     state.ws?.close();
   } catch { /* ignore */ }
@@ -437,7 +547,7 @@ function connect() {
   ws.onopen = () => {
     opened = true;
     state.reconnectAttempts = 0;
-    send({ type: 'register', name: state.desiredName });
+    send({ type: 'register', name: state.desiredName, mediaId: MY_MEDIA_ID, proto: PROTO });
   };
 
   ws.onmessage = (event) => {
@@ -487,13 +597,19 @@ function scheduleReconnect() {
   }, delay);
 }
 
+setInterval(() => {
+  if (state.joined) send({ type: 'ping' });
+}, 20000);
+
 const pendingSignals = [];
 const signalChains = new Map(); // connId -> promise (serializa por conexão)
 function queueSignal(from, data) {
   const key = typeof data.connId === 'string' && data.connId ? data.connId : 'misc';
   const prev = signalChains.get(key) || Promise.resolve();
-  const next = prev.then(() => handleSignal(from, data))
-    .catch((err) => console.error('[cosmic live] signal', err));
+  const next = prev.then(() => Promise.race([
+    handleSignal(from, data),
+    new Promise((r) => setTimeout(r, 10000)) // await pendurado não trava a fila
+  ])).catch((err) => console.error('[cosmic live] signal', err));
   signalChains.set(key, next);
   next.finally(() => { if (signalChains.get(key) === next) signalChains.delete(key); });
 }
@@ -696,6 +812,19 @@ function onRoomState(msg) {
     const queued = pendingSignals.splice(0);
     for (const [from, data] of queued) queueSignal(from, data);
   }
+  drainPendingMediaSignals();
+  warnProtoMismatch();
+}
+
+function warnProtoMismatch() {
+  if (protoWarned) return;
+  for (const p of state.peers.values()) {
+    if (p.proto && p.proto !== PROTO) {
+      protoWarned = true;
+      toast('Alguém está com uma versão antiga do Cosmic Live. Peça pra recarregar a página.');
+      return;
+    }
+  }
 }
 
 function normalizePeer(p) {
@@ -708,6 +837,8 @@ function normalizePeer(p) {
     nameColor: typeof p.nameColor === 'string' ? p.nameColor : '#c4b5fd',
     mic: Boolean(p.mic),
     sharing: { sharing: Boolean(sharing.sharing) || screen || camera, screen, camera },
+    mediaId: typeof p.mediaId === 'string' ? p.mediaId : null,
+    proto: typeof p.proto === 'string' ? p.proto : null,
     owner: Boolean(p.owner)
   };
 }
@@ -716,6 +847,8 @@ function onPeerJoined(msg) {
   if (!msg || !msg.id || msg.id === state.selfId) return;
   state.peers.set(msg.id, normalizePeer(msg));
   renderParticipants();
+  drainPendingMediaSignals();
+  warnProtoMismatch();
   // se estamos transmitindo ou com mic ligado, manda a mídia para o recém-chegado
   for (const kind of ['screen', 'camera', 'mic']) {
     if (!local[kind].active) continue;
@@ -841,6 +974,16 @@ function renderParticipants() {
     icons.innerHTML = participantIcons(entry);
 
     pill.append(avatar, name, icons);
+    const diag = !entry.isSelf && peerDiag.get(entry.id);
+    if (diag && diag.summary) {
+      const d = document.createElement('span');
+      d.className = 'person-diag';
+      d.textContent = diag.summary;
+      d.title = diag.summary;
+      pill.append(d);
+    } else if (diag && diag.lastAck) {
+      pill.title = `Mídia: ${diag.lastAck}`;
+    }
     list.append(pill);
   }
 
@@ -947,6 +1090,36 @@ function ensureTile(peerId, media, stream = null) {
   return tile;
 }
 
+/* Diagnóstico de mídia: contadores por peer/mídia pra separar "oferta não
+   chegou" de "answer não saiu" de "candidato não entrou" — antes tudo era
+   só ICE:new e cada rodada era um chute. O convidado reporta pro remetente
+   (kind:'diag') e o host mostra na pill do participante. */
+const mediaDiag = new Map(); // `${peerId}:${media}` -> contadores
+function diagFor(peerId, media) {
+  const key = `${peerId}:${media}`;
+  let d = mediaDiag.get(key);
+  if (!d) {
+    d = { offers: 0, remoteDesc: 0, answers: 0, candRecv: 0, candAdded: 0, candErr: 0, localCand: 0, lastError: '' };
+    mediaDiag.set(key, d);
+  }
+  return d;
+}
+function diagSummary(peerId, media) {
+  const d = diagFor(peerId, media);
+  let ice = 'sem-conexao';
+  let sinal = '-';
+  for (const c of inConns.values()) {
+    if (c.peerId === peerId && c.media === media) { ice = c.pc.iceConnectionState; sinal = c.pc.signalingState; }
+  }
+  const transport = (state.ws && state.ws._transport) || '?';
+  const brokers = mediaChannel ? mediaChannel.brokersUp() : 0;
+  return `ICE:${ice} sinal:${sinal} ofertas:${d.offers} desc:${d.remoteDesc} resp:${d.answers} cand:${d.candAdded}/${d.candRecv} err:${d.candErr} via:${transport} brokers:${brokers}${d.lastError ? ' erro:' + d.lastError : ''}`;
+}
+function reportDiag(peerId, media) {
+  if (!state.joined || peerId === state.selfId) return;
+  sendSignal(peerId, { kind: 'diag', media, summary: diagSummary(peerId, media) });
+}
+
 // Se o stream chegou mas nenhum frame aparece, não deixa preto silencioso:
 // mostra "Reconectando…" e pede para o remetente refazer a conexão.
 function armFrameWatchdog(tile) {
@@ -958,17 +1131,14 @@ function armFrameWatchdog(tile) {
     if (tile.hasFrame && tile.video.videoWidth > 0) return;
     tile.placeholder.hidden = false;
     tile.placeholderText.textContent = 'Reconectando transmissão… ' + tileDiagSummary(tile);
+    reportDiag(tile.peerId, tile.media);
     scheduleIncomingRecovery(tile.peerId, tile.media);
     armFrameWatchdog(tile);
   }, 6000);
 }
 
 function tileDiagSummary(tile) {
-  let ice = 'sem-conexao';
-  for (const c of inConns.values()) {
-    if (c.peerId === tile.peerId && c.media === tile.media) ice = c.pc.iceConnectionState;
-  }
-  return `(ICE: ${ice} · toque para detalhes)`;
+  return `(${diagSummary(tile.peerId, tile.media)} · toque para detalhes)`;
 }
 
 async function showTileDiag(tile) {
@@ -1115,6 +1285,7 @@ function closeConn(map, connId) {
   if (!conn) return;
   map.delete(connId);
   if (conn.offerTimer) clearInterval(conn.offerTimer);
+  if (conn.answerTimer) clearInterval(conn.answerTimer);
   if (conn.connectWatchdog) clearTimeout(conn.connectWatchdog);
   try { conn.pc.onicecandidate = null; conn.pc.ontrack = null; } catch { /* ignore */ }
   try { conn.pc.close(); } catch { /* ignore */ }
@@ -1253,9 +1424,12 @@ async function startOutgoingForPeer(peerId, kind) {
   const tracks = tracksFor(kind);
   if (!tracks.length) return;
 
-  // evita duplicar conexão do mesmo tipo para o mesmo peer
-  for (const c of outConns.values()) {
-    if (c.peerId === peerId && c.media === kind) return;
+  // evita duplicar conexão do mesmo tipo para o mesmo peer (PC morto
+  // remanescente não pode travar a transmissão pra sempre)
+  for (const [oldId, c] of [...outConns]) {
+    if (c.peerId !== peerId || c.media !== kind) continue;
+    if (c.pc.signalingState === 'closed' || c.pc.connectionState === 'closed') closeConn(outConns, oldId);
+    else return;
   }
 
   const connId = typeof crypto.randomUUID === 'function'
@@ -1267,20 +1441,19 @@ async function startOutgoingForPeer(peerId, kind) {
     pc = new RTCPeerConnection(rtcConfig());
   } catch (err) {
     console.error('[cosmic live] RTCPeerConnection', err);
+    scheduleOutgoingRecovery(peerId, kind);
     return;
   }
-  const conn = { pc, peerId, media: kind, pending: [] };
+  const conn = { pc, peerId, media: kind, pending: [], localCandidates: [] };
   outConns.set(connId, conn);
   adoptOrphanCandidates(connId, conn);
 
-  const stream = new MediaStream(tracks);
-  for (const track of tracks) pc.addTrack(track, stream);
-  preferSafeCodecs(pc);
-  applyQualityToConn(conn);
-
   pc.onicecandidate = (ev) => {
     if (ev.candidate) {
-      sendSignal(peerId, { kind: 'candidate', connId, candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate });
+      const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+      conn.localCandidates.push(cand);
+      diagFor(peerId, kind).localCand += 1;
+      sendSignal(peerId, { kind: 'candidate', connId, candidate: cand });
     }
   };
   pc.onconnectionstatechange = () => {
@@ -1298,11 +1471,17 @@ async function startOutgoingForPeer(peerId, kind) {
   };
 
   try {
+    const stream = new MediaStream(tracks);
+    for (const track of tracks) pc.addTrack(track, stream);
+    preferSafeCodecs(pc);
+    applyQualityToConn(conn);
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     applyQualityToConn(conn);
     const epochKey = `${peerId}:${kind}`;
-    const epoch = (offerEpochs.get(epochKey) || 0) + 1;
+    // base temporal: epoch nunca volta pra 1 quando o convidado reconecta
+    // (antes as ofertas novas eram descartadas como "velhas" pelo guard)
+    const epoch = Math.max((offerEpochs.get(epochKey) || 0) + 1, Date.now() * 1000);
     offerEpochs.set(epochKey, epoch);
     const offerMsg = {
       kind: 'description',
@@ -1322,6 +1501,10 @@ async function startOutgoingForPeer(peerId, kind) {
       }
       resends += 1;
       sendSignal(peerId, offerMsg);
+      // candidato perdido não tinha reenvio nenhum: vai junto no lote
+      if (conn.localCandidates.length) {
+        sendSignal(peerId, { kind: 'candidates', connId, list: conn.localCandidates });
+      }
     }, 4000);
     // ICE preso em checking nunca vira failed sozinho em alguns casos:
     // se não conectar em 14s, refaz (alternando relay nas tentativas pares)
@@ -1333,7 +1516,9 @@ async function startOutgoingForPeer(peerId, kind) {
     }, 14000);
   } catch (err) {
     console.error('[cosmic live] falha ao criar oferta', err);
+    diagFor(peerId, kind).lastError = 'oferta:' + (err && err.name || 'erro');
     closeConn(outConns, connId);
+    scheduleOutgoingRecovery(peerId, kind);
   }
 }
 
@@ -1341,8 +1526,18 @@ function flushPending(conn) {
   if (!conn || !conn.pc.remoteDescription) return;
   const list = conn.pending || [];
   conn.pending = [];
+  const d = diagFor(conn.peerId, conn.media);
   for (const cand of list) {
-    conn.pc.addIceCandidate(cand).catch(() => {});
+    conn.pc.addIceCandidate(cand)
+      .then(() => { d.candAdded += 1; })
+      .catch(() => { d.candErr += 1; });
+  }
+}
+
+function sendAckTo(peerId, stage, connId, media) {
+  const peer = state.peers.get(peerId);
+  if (mediaChannel && peer && peer.mediaId && mediaChannel.brokersUp() > 0) {
+    mediaChannel.sendAck(peer.mediaId, { stage, connId, media });
   }
 }
 
@@ -1390,6 +1585,12 @@ function preferSafeCodecs(pc) {
 }
 
 async function handleSignal(from, data) {
+  if (data.kind === 'diag') {
+    const prev = peerDiag.get(from) || {};
+    peerDiag.set(from, { ...prev, summary: String(data.summary || '').slice(0, 220) });
+    renderParticipants();
+    return;
+  }
   if (data.kind === 'restart-request') {
     const media = data.media === 'screen' || data.media === 'camera' || data.media === 'mic' ? data.media : '';
     if (media && state.joined && local[media]?.active && state.peers.has(from)) {
@@ -1406,6 +1607,9 @@ async function handleSignal(from, data) {
 
     if (desc.type === 'offer') {
       const media = data.media === 'screen' || data.media === 'camera' || data.media === 'mic' ? data.media : 'camera';
+      const diag = diagFor(from, media);
+      diag.offers += 1;
+      sendAckTo(from, 'offer-received', connId, media);
       // reordenação MQTT: oferta velha chegando depois da nova fecharia a
       // conexão boa. Epoch monotônico por remetente/mídia resolve.
       const epoch = Number(data.epoch) || 0;
@@ -1433,12 +1637,15 @@ async function handleSignal(from, data) {
           console.error('[cosmic live] RTCPeerConnection', err);
           return;
         }
-        conn = { pc, peerId: from, media, pending: [] };
+        conn = { pc, peerId: from, media, pending: [], localCandidates: [] };
         inConns.set(connId, conn);
         adoptOrphanCandidates(connId, conn);
         pc.onicecandidate = (ev) => {
           if (ev.candidate) {
-            sendSignal(from, { kind: 'candidate', connId, candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate });
+            const cand = ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate;
+            conn.localCandidates.push(cand);
+            diag.localCand += 1;
+            sendSignal(from, { kind: 'candidate', connId, candidate: cand });
           }
         };
         pc.ontrack = (ev) => {
@@ -1481,18 +1688,46 @@ async function handleSignal(from, data) {
           return;
         }
         await conn.pc.setRemoteDescription({ type: 'offer', sdp: desc.sdp });
+        diag.remoteDesc += 1;
         preferSafeCodecs(conn.pc);
         flushPending(conn);
         const answer = await conn.pc.createAnswer();
         await conn.pc.setLocalDescription(answer);
-        sendSignal(from, {
+        const answerMsg = {
           kind: 'description',
           connId,
           media: conn.media,
           description: { type: conn.pc.localDescription.type, sdp: conn.pc.localDescription.sdp }
-        });
+        };
+        diag.answers += 1;
+        sendSignal(from, answerMsg);
+        sendAckTo(from, 'answer-sent', connId, media);
+        // answer/candidato perdidos não tinham reenvio: repete o lote
+        // até o ICE começar a checar/conectar (máx. 4x a cada 4s)
+        let resends = 0;
+        if (conn.answerTimer) clearInterval(conn.answerTimer);
+        conn.answerTimer = setInterval(() => {
+          const ice = conn.pc.iceConnectionState;
+          if (inConns.get(connId)?.pc !== conn.pc || ice === 'checking' || ice === 'connected' ||
+              ice === 'completed' || resends >= 4) {
+            clearInterval(conn.answerTimer);
+            conn.answerTimer = null;
+            return;
+          }
+          resends += 1;
+          sendSignal(from, answerMsg);
+          if (conn.localCandidates.length) {
+            sendSignal(from, { kind: 'candidates', connId, list: conn.localCandidates });
+          }
+        }, 4000);
       } catch (err) {
         console.error('[cosmic live] falha ao responder oferta', err);
+        diag.lastError = 'responder:' + (err && err.name || 'erro');
+        // antes: PC ficava em inConns com ICE:new pra sempre, sem answer.
+        // Agora fecha, reporta e pede pro remetente refazer na hora.
+        closeConn(inConns, connId);
+        reportDiag(from, media);
+        sendSignal(from, { kind: 'restart-request', media });
       }
       return;
     }
@@ -1500,6 +1735,7 @@ async function handleSignal(from, data) {
     if (desc.type === 'answer') {
       const conn = outConns.get(connId);
       if (!conn) return;
+      diagFor(from, conn.media).answers += 1;
       try {
         if (conn.pc.signalingState === 'have-local-offer') {
           await conn.pc.setRemoteDescription({ type: 'answer', sdp: desc.sdp });
@@ -1512,21 +1748,29 @@ async function handleSignal(from, data) {
     return;
   }
 
-  if (data.kind === 'candidate' && data.candidate) {
+  if ((data.kind === 'candidate' && data.candidate) ||
+      (data.kind === 'candidates' && Array.isArray(data.list))) {
+    const list = data.kind === 'candidates' ? data.list.slice(0, 60) : [data.candidate];
     const conn = inConns.get(connId) || outConns.get(connId);
-    if (!conn) {
-      // MQTT multi-broker entrega fora de ordem: candidato pode chegar
-      // antes da oferta. Guardar e aplicar quando a conexão nascer.
-      bufferOrphanCandidate(connId, data.candidate);
-      return;
+    for (const candidate of list) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      if (!conn) {
+        // MQTT multi-broker entrega fora de ordem: candidato pode chegar
+        // antes da oferta. Guardar e aplicar quando a conexão nascer.
+        bufferOrphanCandidate(connId, candidate);
+        continue;
+      }
+      const d = diagFor(conn.peerId, conn.media);
+      d.candRecv += 1;
+      if (!conn.pc.remoteDescription || !conn.pc.remoteDescription.type) {
+        conn.pending.push(candidate);
+        continue;
+      }
+      try {
+        await conn.pc.addIceCandidate(candidate);
+        d.candAdded += 1;
+      } catch { d.candErr += 1; }
     }
-    if (!conn.pc.remoteDescription || !conn.pc.remoteDescription.type) {
-      conn.pending.push(data.candidate);
-      return;
-    }
-    try {
-      await conn.pc.addIceCandidate(data.candidate);
-    } catch { /* candidato fora de ordem ou inválido */ }
   }
 }
 
